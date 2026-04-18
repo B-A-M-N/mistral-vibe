@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncGenerator, Sequence
 import json
 import os
@@ -9,6 +10,19 @@ from typing import TYPE_CHECKING, Literal, NamedTuple, cast
 import httpx
 from mistralai.client import Mistral
 from mistralai.client.errors import SDKError
+
+# Transient transport errors that can be safely retried once
+_TRANSIENT_HTTPX_ERRORS: tuple[type[Exception], ...] = (
+    httpx.ReadError,
+    httpx.RemoteProtocolError,
+    httpx.ConnectError,
+    httpx.ConnectTimeout,
+    httpx.PoolTimeout,
+    httpx.ReadTimeout,
+    httpx.WriteError,
+    httpx.WriteTimeout,
+)
+
 from mistralai.client.models import (
     AssistantMessage,
     AssistantMessageContent,
@@ -182,6 +196,7 @@ _THINKING_TO_REASONING_EFFORT: dict[str, ReasoningEffortValue] = {
 class MistralBackend:
     def __init__(self, provider: ProviderConfig, timeout: float = 720.0) -> None:
         self._client: Mistral | None = None
+        self._client_lock = asyncio.Lock()
         self._provider = provider
         self._mapper = MistralMapper()
         self._api_key = (
@@ -244,10 +259,60 @@ class MistralBackend:
             retry_config=self._retry_config,
         )
 
-    def _get_client(self) -> Mistral:
+    async def _get_client(self) -> Mistral:
         if self._client is None:
-            self._client = self._create_mistral_client()
+            async with self._client_lock:
+                # Double-check after acquiring lock
+                if self._client is None:
+                    self._client = self._create_mistral_client()
         return self._client
+
+    def _is_transient_transport_error(self, e: Exception) -> bool:
+        """Classify if an exception is a transient transport error worth retrying.
+        
+        Be conservative: false positives are worse than false negatives.
+        Only returns True for known transport-layer errors that can be
+        safely retried once without side effects.
+        """
+        # Direct httpx transient errors
+        if isinstance(e, _TRANSIENT_HTTPX_ERRORS):
+            return True
+        
+        # SDKError that wraps a transient httpx error in its cause chain
+        if isinstance(e, SDKError):
+            cause = getattr(e, "__cause__", None)
+            while cause is not None:
+                if isinstance(cause, _TRANSIENT_HTTPX_ERRORS):
+                    return True
+                cause = getattr(cause, "__cause__", None)
+        
+        # RuntimeError from concurrent client closure
+        # This occurs when Task A resets the client while Task B is mid-request
+        if isinstance(e, RuntimeError):
+            error_str = str(e).lower()
+            if "client has been closed" in error_str:
+                return True
+        
+        # Fallback: check for known TLS corruption error strings
+        # Only match on exact, specific error patterns to avoid false positives
+        error_str = str(e).lower()
+        if "sslv3_alert_bad_record_mac" in error_str:
+            return True
+        
+        return False
+
+    async def _reset_client(self) -> None:
+        """Dispose of the cached client and ensure next request creates a fresh one.
+        
+        Properly closes the async HTTP client to release file descriptors
+        and connection pool resources.
+        """
+        if self._client is not None:
+            # Use the async context manager exit to properly close the client
+            # This invokes Mistral.__aexit__ which calls aclose() on the underlying
+            # httpx.AsyncClient, releasing all connection resources
+            await self._client.__aexit__(None, None, None)
+            self._client = None
 
     async def complete(
         self,
@@ -261,72 +326,100 @@ class MistralBackend:
         extra_headers: dict[str, str] | None,
         metadata: dict[str, str] | None = None,
     ) -> LLMChunk:
-        try:
-            merged_messages = merge_consecutive_user_messages(messages)
-            reasoning_effort = _THINKING_TO_REASONING_EFFORT.get(model.thinking)
-            if reasoning_effort is not None:
-                temperature = 1.0
+        # Bounded retry: max 2 attempts (1 original + 1 retry)
+        last_error: Exception | None = None
+        for attempt in range(2):
+            try:
+                merged_messages = merge_consecutive_user_messages(messages)
+                reasoning_effort = _THINKING_TO_REASONING_EFFORT.get(model.thinking)
+                if reasoning_effort is not None:
+                    temperature = 1.0
 
-            response = await self._get_client().chat.complete_async(
-                model=model.name,
-                messages=[self._mapper.prepare_message(msg) for msg in merged_messages],
-                temperature=temperature,
-                tools=[self._mapper.prepare_tool(tool) for tool in tools]
-                if tools
-                else None,
-                max_tokens=max_tokens,
-                tool_choice=self._mapper.prepare_tool_choice(tool_choice)
-                if tool_choice
-                else None,
-                http_headers=extra_headers,
-                metadata=metadata,
-                stream=False,
-                reasoning_effort=reasoning_effort,
-            )
-
-            message = response.choices[0].message
-            parsed = (
-                self._mapper.parse_content(message.content)
-                if message and message.content
-                else ParsedContent(content="", reasoning_content=None)
-            )
-            return LLMChunk(
-                message=LLMMessage(
-                    role=Role.assistant,
-                    content=parsed.content,
-                    reasoning_content=parsed.reasoning_content,
-                    tool_calls=self._mapper.parse_tool_calls(message.tool_calls)
-                    if message and message.tool_calls
+                client = await self._get_client()
+                response = await client.chat.complete_async(
+                    model=model.name,
+                    messages=[self._mapper.prepare_message(msg) for msg in merged_messages],
+                    temperature=temperature,
+                    tools=[self._mapper.prepare_tool(tool) for tool in tools]
+                    if tools
                     else None,
-                ),
-                usage=LLMUsage(
-                    prompt_tokens=response.usage.prompt_tokens or 0,
-                    completion_tokens=response.usage.completion_tokens or 0,
-                ),
-            )
+                    max_tokens=max_tokens,
+                    tool_choice=self._mapper.prepare_tool_choice(tool_choice)
+                    if tool_choice
+                    else None,
+                    http_headers=extra_headers,
+                    metadata=metadata,
+                    stream=False,
+                    reasoning_effort=reasoning_effort,
+                )
 
-        except SDKError as e:
-            raise BackendErrorBuilder.build_http_error(
-                provider=self._provider.name,
-                endpoint=self._server_url,
-                error=e,
-                model=model.name,
-                messages=messages,
-                temperature=temperature,
-                has_tools=bool(tools),
-                tool_choice=tool_choice,
-            ) from e
-        except httpx.RequestError as e:
-            raise BackendErrorBuilder.build_request_error(
-                provider=self._provider.name,
-                endpoint=self._server_url,
-                error=e,
-                model=model.name,
-                messages=messages,
-                temperature=temperature,
-                has_tools=bool(tools),
-                tool_choice=tool_choice,
-            ) from e
+                message = response.choices[0].message
+                parsed = (
+                    self._mapper.parse_content(message.content)
+                    if message and message.content
+                    else ParsedContent(content="", reasoning_content=None)
+                )
+                return LLMChunk(
+                    message=LLMMessage(
+                        role=Role.assistant,
+                        content=parsed.content,
+                        reasoning_content=parsed.reasoning_content,
+                        tool_calls=self._mapper.parse_tool_calls(message.tool_calls)
+                        if message and message.tool_calls
+                        else None,
+                    ),
+                    usage=LLMUsage(
+                        prompt_tokens=response.usage.prompt_tokens or 0,
+                        completion_tokens=response.usage.completion_tokens or 0,
+                    ),
+                )
+
+            except (SDKError, httpx.RequestError, RuntimeError) as e:
+                last_error = e
+                # Only retry on first attempt and only for transient transport errors
+                if attempt == 0 and self._is_transient_transport_error(e):
+                    await self._reset_client()
+                    continue
+                # Non-transient or second failure: raise normally
+                if isinstance(e, SDKError):
+                    raise BackendErrorBuilder.build_http_error(
+                        provider=self._provider.name,
+                        endpoint=self._server_url,
+                        error=e,
+                        model=model.name,
+                        messages=messages,
+                        temperature=temperature,
+                        has_tools=bool(tools),
+                        tool_choice=tool_choice,
+                    ) from e
+                elif isinstance(e, httpx.RequestError):
+                    raise BackendErrorBuilder.build_request_error(
+                        provider=self._provider.name,
+                        endpoint=self._server_url,
+                        error=e,
+                        model=model.name,
+                        messages=messages,
+                        temperature=temperature,
+                        has_tools=bool(tools),
+                        tool_choice=tool_choice,
+                    ) from e
+                else:
+                    # RuntimeError - surface as BackendError for consistency
+                    raise BackendErrorBuilder.build_request_error(
+                        provider=self._provider.name,
+                        endpoint=self._server_url,
+                        error=e,
+                        model=model.name,
+                        messages=messages,
+                        temperature=temperature,
+                        has_tools=bool(tools),
+                        tool_choice=tool_choice,
+                    ) from e
+        
+        # This should not be reached, but just in case
+        if last_error is not None:
+            raise last_error
+        raise RuntimeError("Unexpected state in complete retry loop")
 
     async def complete_streaming(
         self,
@@ -340,78 +433,118 @@ class MistralBackend:
         extra_headers: dict[str, str] | None,
         metadata: dict[str, str] | None = None,
     ) -> AsyncGenerator[LLMChunk, None]:
-        try:
-            merged_messages = merge_consecutive_user_messages(messages)
-            reasoning_effort = _THINKING_TO_REASONING_EFFORT.get(model.thinking)
-            if reasoning_effort is not None:
-                temperature = 1.0
+        # Track if we've yielded any chunk to prevent retry after partial emission
+        yielded_any_chunk = False
+        
+        # Bounded retry: max 2 attempts (1 original + 1 retry)
+        # Only retry if NO chunk has been yielded yet
+        last_error: Exception | None = None
+        for attempt in range(2):
+            try:
+                merged_messages = merge_consecutive_user_messages(messages)
+                reasoning_effort = _THINKING_TO_REASONING_EFFORT.get(model.thinking)
+                if reasoning_effort is not None:
+                    temperature = 1.0
 
-            stream = await self._get_client().chat.stream_async(
-                model=model.name,
-                messages=[self._mapper.prepare_message(msg) for msg in merged_messages],
-                temperature=temperature,
-                tools=[self._mapper.prepare_tool(tool) for tool in tools]
-                if tools
-                else None,
-                max_tokens=max_tokens,
-                tool_choice=self._mapper.prepare_tool_choice(tool_choice)
-                if tool_choice
-                else None,
-                http_headers=extra_headers,
-                metadata=metadata,
-                reasoning_effort=reasoning_effort,
-            )
-            correlation_id = stream.response.headers.get("mistral-correlation-id")
-            async for chunk in stream:
-                parsed = (
-                    self._mapper.parse_content(chunk.data.choices[0].delta.content)
-                    if chunk.data.choices[0].delta.content
-                    else ParsedContent(content="", reasoning_content=None)
+                client = await self._get_client()
+                stream = await client.chat.stream_async(
+                    model=model.name,
+                    messages=[self._mapper.prepare_message(msg) for msg in merged_messages],
+                    temperature=temperature,
+                    tools=[self._mapper.prepare_tool(tool) for tool in tools]
+                    if tools
+                    else None,
+                    max_tokens=max_tokens,
+                    tool_choice=self._mapper.prepare_tool_choice(tool_choice)
+                    if tool_choice
+                    else None,
+                    http_headers=extra_headers,
+                    metadata=metadata,
+                    reasoning_effort=reasoning_effort,
                 )
-                yield LLMChunk(
-                    message=LLMMessage(
-                        role=Role.assistant,
-                        content=parsed.content,
-                        reasoning_content=parsed.reasoning_content,
-                        tool_calls=self._mapper.parse_tool_calls(
-                            chunk.data.choices[0].delta.tool_calls
+                # EventStreamAsync supports both context manager and async iterator
+                # Using async with ensures response is properly closed on exit
+                async with stream:
+                    correlation_id = stream.response.headers.get("mistral-correlation-id")
+                    async for chunk in stream:
+                        yielded_any_chunk = True
+                        parsed = (
+                            self._mapper.parse_content(chunk.data.choices[0].delta.content)
+                            if chunk.data.choices[0].delta.content
+                            else ParsedContent(content="", reasoning_content=None)
                         )
-                        if chunk.data.choices[0].delta.tool_calls
-                        else None,
-                    ),
-                    usage=LLMUsage(
-                        prompt_tokens=chunk.data.usage.prompt_tokens or 0
-                        if chunk.data.usage
-                        else 0,
-                        completion_tokens=chunk.data.usage.completion_tokens or 0
-                        if chunk.data.usage
-                        else 0,
-                    ),
-                    correlation_id=correlation_id,
-                )
+                        yield LLMChunk(
+                            message=LLMMessage(
+                                role=Role.assistant,
+                                content=parsed.content,
+                                reasoning_content=parsed.reasoning_content,
+                                tool_calls=self._mapper.parse_tool_calls(
+                                    chunk.data.choices[0].delta.tool_calls
+                                )
+                                if chunk.data.choices[0].delta.tool_calls
+                                else None,
+                            ),
+                            usage=LLMUsage(
+                                prompt_tokens=chunk.data.usage.prompt_tokens or 0
+                                if chunk.data.usage
+                                else 0,
+                                completion_tokens=chunk.data.usage.completion_tokens or 0
+                                if chunk.data.usage
+                                else 0,
+                            ),
+                            correlation_id=correlation_id,
+                        )
+                
+                # Stream completed successfully
+                return
 
-        except SDKError as e:
-            raise BackendErrorBuilder.build_http_error(
-                provider=self._provider.name,
-                endpoint=self._server_url,
-                error=e,
-                model=model.name,
-                messages=messages,
-                temperature=temperature,
-                has_tools=bool(tools),
-                tool_choice=tool_choice,
-            ) from e
-        except httpx.RequestError as e:
-            raise BackendErrorBuilder.build_request_error(
-                provider=self._provider.name,
-                endpoint=self._server_url,
-                error=e,
-                model=model.name,
-                messages=messages,
-                temperature=temperature,
-                has_tools=bool(tools),
-                tool_choice=tool_choice,
-            ) from e
+            except (SDKError, httpx.RequestError, RuntimeError) as e:
+                last_error = e
+                # CRITICAL: Only retry if NO chunk has been yielded yet
+                # Retying after yielding would cause duplicate output/tool calls
+                if attempt == 0 and not yielded_any_chunk and self._is_transient_transport_error(e):
+                    await self._reset_client()
+                    continue
+                # Non-transient, already yielded, or second failure: raise normally
+                if isinstance(e, SDKError):
+                    raise BackendErrorBuilder.build_http_error(
+                        provider=self._provider.name,
+                        endpoint=self._server_url,
+                        error=e,
+                        model=model.name,
+                        messages=messages,
+                        temperature=temperature,
+                        has_tools=bool(tools),
+                        tool_choice=tool_choice,
+                    ) from e
+                elif isinstance(e, httpx.RequestError):
+                    raise BackendErrorBuilder.build_request_error(
+                        provider=self._provider.name,
+                        endpoint=self._server_url,
+                        error=e,
+                        model=model.name,
+                        messages=messages,
+                        temperature=temperature,
+                        has_tools=bool(tools),
+                        tool_choice=tool_choice,
+                    ) from e
+                else:
+                    # RuntimeError - surface as BackendError for consistency
+                    raise BackendErrorBuilder.build_request_error(
+                        provider=self._provider.name,
+                        endpoint=self._server_url,
+                        error=e,
+                        model=model.name,
+                        messages=messages,
+                        temperature=temperature,
+                        has_tools=bool(tools),
+                        tool_choice=tool_choice,
+                    ) from e
+        
+        # This should not be reached, but just in case
+        if last_error is not None:
+            raise last_error
+        raise RuntimeError("Unexpected state in complete_streaming retry loop")
 
     async def count_tokens(
         self,
