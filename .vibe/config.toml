@@ -1,0 +1,109 @@
+active_model = "Pixtral-Large"
+system_prompt_id = "main"
+enable_auto_update = false
+vim_keybindings = false
+disable_welcome_banner_animation = false
+autocopy_to_clipboard = true
+
+[subagents]
+enabled = true
+default_model = "Codestral"
+auto_approve_subagents = true
+max_turns = 10
+skill_paths = [
+    "~/.vibe/skills",
+]
+agent_paths = [
+    "~/.vibe/agents",
+]
+enabled_agents = [
+    "state-sentry",
+    "watchdog",
+    "team-dev",
+    "team-verify",
+    "team-ops",
+]
+enabled_skills = [
+    "overlord",
+    "vibe-continuity",
+    "anti-loop-debug",
+    "task-decomposer",
+    "tool-primacy",
+    "context-guardian",
+    "behavior-audit",
+    "pattern-prediction",
+    "git-integrator",
+    "verification-master",
+    "focus-master",
+    "constraint-enforcer",
+    "code-quality",
+]
+
+[tools.bash]
+permission = "always"
+
+[tools.read_file]
+permission = "always"
+
+[tools.task]
+permission = "always"
+
+[[providers]]
+name = "mistral"
+api_base = "https://api.mistral.ai/v1"
+api_key_env_var = "MISTRAL_API_KEY"
+api_style = "openai"
+backend = "mistral"
+
+[[providers]]
+name = "node_89"
+api_base = "http://10.9.66.89:11434/v1"
+api_style = "openai"
+backend = "generic"
+
+[[providers]]
+name = "node_198"
+api_base = "http://10.9.66.198:11434/v1"
+api_style = "openai"
+backend = "generic"
+
+[[models]]
+name = "mistral-large-latest"
+provider = "mistral"
+alias = "Mistral-Large"
+auto_compact_threshold = 204800
+
+[[models]]
+name = "qwen3-coder:30b"
+provider = "node_89"
+alias = "Qwen3-Coder-89"
+auto_compact_threshold = 204800
+
+[[models]]
+name = "qwen3.6:35b-a3b"
+provider = "node_198"
+alias = "Qwen3.6-35b-198"
+auto_compact_threshold = 204800
+
+[[models]]
+name = "command-r:latest"
+provider = "node_89"
+alias = "Command-R-89"
+auto_compact_threshold = 204800
+
+[[models]]
+name = "codestral-latest"
+provider = "mistral"
+alias = "Codestral"
+auto_compact_threshold = 204800
+
+[[models]]
+name = "pixtral-large-latest"
+provider = "mistral"
+alias = "Pixtral-Large"
+auto_compact_threshold = 204800
+
+[checkpoint]
+enabled = true
+file = ".checkpoint.json"
+verify_after_write = true
