@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import tempfile
 
+from vibe.core.paths import VIBE_HOME
 
 UPDATE_GUARD_ROOT = Path.home() / ".vibe" / "update-guard" / "sessions"
 UPDATE_BACKUP_REF_PREFIX = "refs/vibe-update-backups"
@@ -38,6 +39,14 @@ class RestoreIssue:
 
 
 @dataclass(frozen=True, slots=True)
+class RuntimeCustomization:
+    label: str
+    source_path: str
+    backup_path: str
+    kind: str
+
+
+@dataclass(frozen=True, slots=True)
 class UpdateSession:
     session_id: str
     session_dir: Path
@@ -46,12 +55,14 @@ class UpdateSession:
     backup_ref: str
     target_ref: str
     original_head: str
+    runtime_customizations: list[RuntimeCustomization]
 
 
 @dataclass(frozen=True, slots=True)
 class PreflightReport:
     issues: list[RestoreIssue]
     problematic_files: list[str]
+    runtime_customizations: list[RuntimeCustomization]
 
     @property
     def has_breakages(self) -> bool:
@@ -126,6 +137,22 @@ def _parse_porcelain_status(raw: str) -> list[LocalChange]:
     return changes
 
 
+def _has_directory_content(path: Path) -> bool:
+    try:
+        next(path.iterdir())
+    except (StopIteration, FileNotFoundError, NotADirectoryError):
+        return False
+    return True
+
+
+def _copy_runtime_path(source: Path, destination: Path) -> None:
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    if source.is_dir():
+        shutil.copytree(source, destination, dirs_exist_ok=True)
+        return
+    shutil.copy2(source, destination)
+
+
 def _prompt_choice(
     input_fn: Callable[[str], str],
     output_fn: Callable[[str], None],
@@ -167,6 +194,7 @@ class GitUpdateGuard:
                 f"Backup ref: {session.backup_ref} ({session.original_head[:12]})"
             )
             self.output_fn(f"Session: {session.session_dir}")
+            self._print_runtime_customizations(session.runtime_customizations)
             return True
 
         report = self._run_preflight(session=session, local_changes=local_changes)
@@ -188,6 +216,7 @@ class GitUpdateGuard:
                 self.output_fn("Update canceled. Your current tree was restored.")
                 self.output_fn(f"Saved backup: {session.stash_label}")
                 self.output_fn(f"Session: {session.session_dir}")
+                self._print_runtime_customizations(session.runtime_customizations)
                 return False
 
     def _detect_repo_root(self) -> Path:
@@ -235,6 +264,7 @@ class GitUpdateGuard:
         )
 
         stash_ref, stash_label = self._stash_local_changes(session_id)
+        runtime_customizations = self._snapshot_runtime_customizations(session_dir)
         manifest = {
             "session_id": session_id,
             "target_ref": target_ref,
@@ -243,6 +273,15 @@ class GitUpdateGuard:
             "stash_ref": stash_ref,
             "stash_label": stash_label,
             "repo_root": str(self.repo_root),
+            "runtime_customizations": [
+                {
+                    "label": item.label,
+                    "source_path": item.source_path,
+                    "backup_path": item.backup_path,
+                    "kind": item.kind,
+                }
+                for item in runtime_customizations
+            ],
         }
         (session_dir / "manifest.json").write_text(
             json.dumps(manifest, indent=2), encoding="utf-8"
@@ -256,7 +295,67 @@ class GitUpdateGuard:
             backup_ref=backup_ref,
             target_ref=target_ref,
             original_head=original_head,
+            runtime_customizations=runtime_customizations,
         )
+
+    def _collect_runtime_customization_sources(
+        self,
+    ) -> list[tuple[str, Path, str]]:
+        vibe_home = VIBE_HOME.path
+        candidates = (
+            ("global skills", vibe_home / "skills", "dir"),
+            ("global agents", vibe_home / "agents", "dir"),
+            ("global prompts", vibe_home / "prompts", "dir"),
+            ("global config", vibe_home / "config.toml", "file"),
+            ("user AGENTS", vibe_home / "AGENTS.md", "file"),
+        )
+
+        sources: list[tuple[str, Path, str]] = []
+        for label, source, kind in candidates:
+            exists = (
+                _has_directory_content(source)
+                if kind == "dir"
+                else source.is_file()
+            )
+            if not exists:
+                continue
+            sources.append((label, source, kind))
+        return sources
+
+    def _snapshot_runtime_customizations(
+        self, session_dir: Path
+    ) -> list[RuntimeCustomization]:
+        runtime_root = session_dir / "runtime"
+        customizations: list[RuntimeCustomization] = []
+        for label, source, kind in self._collect_runtime_customization_sources():
+
+            backup_path = runtime_root / source.name
+            _copy_runtime_path(source, backup_path)
+            customizations.append(
+                RuntimeCustomization(
+                    label=label,
+                    source_path=str(source),
+                    backup_path=str(backup_path),
+                    kind=kind,
+                )
+            )
+
+        (session_dir / "runtime_customizations.json").write_text(
+            json.dumps(
+                [
+                    {
+                        "label": item.label,
+                        "source_path": item.source_path,
+                        "backup_path": item.backup_path,
+                        "kind": item.kind,
+                    }
+                    for item in customizations
+                ],
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+        return customizations
 
     def _stash_local_changes(self, session_id: str) -> tuple[str | None, str | None]:
         label = f"vibe-update-backup:{session_id}"
@@ -353,6 +452,7 @@ class GitUpdateGuard:
                         return PreflightReport(
                             issues=issues,
                             problematic_files=problematic_files,
+                            runtime_customizations=session.runtime_customizations,
                         )
 
                 issues.extend(self._run_restore_checks(temp_path, python_files))
@@ -367,6 +467,7 @@ class GitUpdateGuard:
                 return PreflightReport(
                     issues=issues,
                     problematic_files=problematic_files,
+                    runtime_customizations=session.runtime_customizations,
                 )
             finally:
                 _run_git(
@@ -427,6 +528,10 @@ class GitUpdateGuard:
             self.output_fn("Detected problems:")
             for issue in report.issues:
                 self.output_fn(f"- {issue.message}")
+            self._print_runtime_customizations(
+                report.runtime_customizations,
+                heading="Saved external runtime customizations:",
+            )
             self.output_fn("")
             self.output_fn("1. Update and try to merge these local changes anyway")
             self.output_fn("2. Update clean and keep these local changes saved for later")
@@ -436,10 +541,28 @@ class GitUpdateGuard:
         self.output_fn(
             "No breaking changes detected while restoring your local changes into the updated code."
         )
+        self._print_runtime_customizations(
+            report.runtime_customizations,
+            heading="Saved external runtime customizations:",
+        )
         self.output_fn("")
         self.output_fn("1. Update and merge these local changes")
         self.output_fn("2. Update clean and keep these local changes saved for later")
         self.output_fn("3. Cancel")
+
+    def _print_runtime_customizations(
+        self,
+        runtime_customizations: list[RuntimeCustomization],
+        *,
+        heading: str = "Saved external runtime customizations:",
+    ) -> None:
+        if not runtime_customizations:
+            return
+
+        self.output_fn("")
+        self.output_fn(heading)
+        for item in runtime_customizations:
+            self.output_fn(f"- {item.label}: {item.source_path}")
 
     def _current_branch_name(self) -> str | None:
         result = _run_git(
@@ -488,12 +611,14 @@ class GitUpdateGuard:
                 self.output_fn(f"Saved stash: {session.stash_label}")
                 self.output_fn(f"Backup ref: {session.backup_ref}")
                 self.output_fn(f"Session: {session.session_dir}")
+                self._print_runtime_customizations(session.runtime_customizations)
                 return False
 
         self.output_fn(f"Updated to {session.target_ref} and restored your local changes.")
         self.output_fn(f"Saved stash: {session.stash_label}")
         self.output_fn(f"Backup ref: {session.backup_ref}")
         self.output_fn(f"Session: {session.session_dir}")
+        self._print_runtime_customizations(session.runtime_customizations)
         return True
 
     def _apply_update_without_restore(
@@ -511,6 +636,11 @@ class GitUpdateGuard:
             self.output_fn(f"- stash ref: {session.stash_ref}")
         self.output_fn(f"- backup ref: {session.backup_ref}")
         self.output_fn(f"- session: {session.session_dir}")
+        if session.runtime_customizations:
+            self.output_fn("")
+            self.output_fn("Saved external runtime customizations:")
+            for item in session.runtime_customizations:
+                self.output_fn(f"- {item.label}: {item.source_path}")
         if problematic_files:
             self.output_fn("")
             self.output_fn("Files to repair:")
@@ -532,6 +662,8 @@ def run_interactive_update(
 def run_auto_update_if_safe(*, cwd: Path) -> bool:
     guard = GitUpdateGuard(cwd=cwd, input_fn=input, output_fn=lambda _: None)
     if guard._collect_local_changes():
+        return False
+    if guard._collect_runtime_customization_sources():
         return False
 
     target_ref = guard._resolve_target_ref()

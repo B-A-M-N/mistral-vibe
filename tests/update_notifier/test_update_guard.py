@@ -7,7 +7,9 @@ from vibe.cli.update_notifier.guard import (
     LocalChange,
     PreflightReport,
     RestoreIssue,
+    RuntimeCustomization,
     UpdateSession,
+    run_auto_update_if_safe,
 )
 
 
@@ -37,6 +39,14 @@ def test_guard_option_two_updates_cleanly_and_reports_saved_paths(
         backup_ref="refs/vibe-update-backups/2026-04-23T21-00-00Z",
         target_ref="upstream/main",
         original_head="abc123def456",
+        runtime_customizations=[
+            RuntimeCustomization(
+                label="global skills",
+                source_path="/home/test/.vibe/skills",
+                backup_path=str(tmp_path / "session" / "runtime" / "skills"),
+                kind="dir",
+            )
+        ],
     )
     monkeypatch.setattr(
         GitUpdateGuard, "_create_session", lambda self, **_: session
@@ -55,6 +65,7 @@ def test_guard_option_two_updates_cleanly_and_reports_saved_paths(
                 )
             ],
             problematic_files=["vibe/core/agent_loop.py"],
+            runtime_customizations=session.runtime_customizations,
         ),
     )
     monkeypatch.setattr(
@@ -81,5 +92,21 @@ def test_guard_option_two_updates_cleanly_and_reports_saved_paths(
     assert "stash: vibe-update-backup:2026-04-23T21-00-00Z" in rendered
     assert "backup ref: refs/vibe-update-backups/2026-04-23T21-00-00Z" in rendered
     assert "session: " in rendered
+    assert "Saved external runtime customizations:" in rendered
+    assert "- global skills: /home/test/.vibe/skills" in rendered
     assert "Files to repair:" in rendered
     assert "- vibe/core/agent_loop.py" in rendered
+
+
+def test_auto_update_is_blocked_when_runtime_customizations_exist(
+    monkeypatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(GitUpdateGuard, "_detect_repo_root", lambda self: tmp_path)
+    monkeypatch.setattr(GitUpdateGuard, "_collect_local_changes", lambda self: [])
+    monkeypatch.setattr(
+        GitUpdateGuard,
+        "_collect_runtime_customization_sources",
+        lambda self: [("global skills", Path("/home/test/.vibe/skills"), "dir")],
+    )
+
+    assert run_auto_update_if_safe(cwd=tmp_path) is False
