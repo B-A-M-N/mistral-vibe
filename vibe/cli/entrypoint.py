@@ -8,6 +8,7 @@ import sys
 from rich import print as rprint
 
 from vibe import __version__
+from vibe.cli.update_notifier.guard import UpdateGuardError, run_interactive_update
 from vibe.core.agents.models import BuiltinAgentName
 from vibe.core.config.harness_files import init_harness_files_manager
 from vibe.core.trusted_folders import find_trustable_files, trusted_folders_manager
@@ -83,6 +84,11 @@ def parse_arguments() -> argparse.Namespace:
         metavar="DIR",
         help="Change to this directory before running",
     )
+    parser.add_argument(
+        "--update",
+        action="store_true",
+        help="Update this checkout to upstream/main with local-change safety checks.",
+    )
 
     # Feature flag for teleport, not exposed to the user yet
     parser.add_argument("--teleport", action="store_true", help=argparse.SUPPRESS)
@@ -156,6 +162,17 @@ def main() -> None:
             )
             sys.exit(1)
         os.chdir(workdir)
+
+    is_update_command = args.update or (
+        args.prompt is None and args.initial_prompt in {"update", "safe-update"}
+    )
+    if is_update_command:
+        try:
+            success = run_interactive_update(cwd=Path.cwd())
+        except UpdateGuardError as error:
+            rprint(f"[red]{error}[/]")
+            sys.exit(1)
+        sys.exit(0 if success else 1)
 
     is_interactive = args.prompt is None
     if is_interactive:

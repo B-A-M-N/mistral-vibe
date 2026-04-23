@@ -5,6 +5,16 @@ from vibe.cli.update_notifier.adapters.filesystem_update_cache_repository import
 )
 from vibe.cli.update_notifier.adapters.github_update_gateway import GitHubUpdateGateway
 from vibe.cli.update_notifier.adapters.pypi_update_gateway import PyPIUpdateGateway
+from vibe.cli.update_notifier.guard import (
+    GitUpdateGuard,
+    LocalChange,
+    PreflightReport,
+    RestoreIssue,
+    UpdateGuardError,
+    UpdateSession,
+    run_auto_update_if_safe,
+    run_interactive_update,
+)
 from vibe.cli.update_notifier.ports.update_cache_repository import (
     UpdateCache,
     UpdateCacheRepository,
@@ -31,17 +41,25 @@ __all__ = [
     "DEFAULT_GATEWAY_MESSAGES",
     "FileSystemUpdateCacheRepository",
     "GitHubUpdateGateway",
+    "GitUpdateGuard",
+    "LocalChange",
     "PyPIUpdateGateway",
+    "PreflightReport",
+    "RestoreIssue",
     "Update",
     "UpdateAvailability",
     "UpdateCache",
     "UpdateCacheRepository",
     "UpdateError",
+    "UpdateGuardError",
     "UpdateGateway",
     "UpdateGatewayCause",
     "UpdateGatewayError",
+    "UpdateSession",
     "get_update_if_available",
     "load_whats_new_content",
     "mark_version_as_seen",
+    "run_auto_update_if_safe",
+    "run_interactive_update",
     "should_show_whats_new",
 ]

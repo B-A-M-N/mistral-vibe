@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable
 from dataclasses import dataclass
+from pathlib import Path
 import time
 
 from packaging.version import InvalidVersion, Version
@@ -14,6 +15,7 @@ from vibe.cli.update_notifier import (
     UpdateGateway,
     UpdateGatewayCause,
     UpdateGatewayError,
+    run_auto_update_if_safe,
 )
 
 UPDATE_CACHE_TTL_SECONDS = 24 * 60 * 60
@@ -126,6 +128,12 @@ UPDATE_COMMANDS = ["uv tool upgrade mistral-vibe", "brew upgrade mistral-vibe"]
 
 
 async def do_update() -> bool:
+    try:
+        if await asyncio.to_thread(run_auto_update_if_safe, cwd=Path.cwd()):
+            return True
+    except Exception:
+        pass
+
     for command in UPDATE_COMMANDS:
         process = await asyncio.create_subprocess_shell(
             command,
