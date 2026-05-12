@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import AsyncGenerator
 from enum import StrEnum, auto
 import time
 import types
@@ -10,6 +11,7 @@ import httpx
 from pydantic import BaseModel, Field, ValidationError
 
 from vibe.core.teleport.errors import ServiceTeleportError
+from vibe.core.utils.http import build_ssl_context
 
 
 class GitHubParams(BaseModel):
@@ -120,7 +122,9 @@ class NuageClient:
 
     async def __aenter__(self) -> NuageClient:
         if self._client is None:
-            self._client = httpx.AsyncClient(timeout=httpx.Timeout(self._timeout))
+            self._client = httpx.AsyncClient(
+                timeout=httpx.Timeout(self._timeout), verify=build_ssl_context()
+            )
         return self
 
     async def __aexit__(
@@ -136,7 +140,9 @@ class NuageClient:
     @property
     def _http_client(self) -> httpx.AsyncClient:
         if self._client is None:
-            self._client = httpx.AsyncClient(timeout=httpx.Timeout(self._timeout))
+            self._client = httpx.AsyncClient(
+                timeout=httpx.Timeout(self._timeout), verify=build_ssl_context()
+            )
             self._owns_client = True
         return self._client
 
@@ -184,12 +190,13 @@ class NuageClient:
 
     async def wait_for_github_connection(
         self, execution_id: str, timeout: float = 600.0, interval: float = 2.0
-    ) -> GitHubPublicData:
+    ) -> AsyncGenerator[GitHubPublicData, None]:
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             github_data = await self.get_github_integration(execution_id)
+            yield github_data
             if github_data.connected:
-                return github_data
+                return
             if github_data.is_error:
                 raise ServiceTeleportError(
                     github_data.error

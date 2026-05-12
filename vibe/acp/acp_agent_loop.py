@@ -3,10 +3,10 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncGenerator, Callable
 from contextlib import aclosing
-import inspect
 import logging
 import os
 from pathlib import Path
+import signal
 import sys
 from typing import Any, cast, override
 from uuid import uuid4
@@ -52,6 +52,7 @@ from acp.schema import (
     SessionConfigOptionSelect,
     SessionForkCapabilities,
     SessionInfo,
+    SessionInfoUpdate,
     SessionListCapabilities,
     SetSessionConfigOptionResponse,
     SseMcpServer,
@@ -84,6 +85,7 @@ from vibe.acp.exceptions import (
 from vibe.acp.session import AcpSessionLoop
 from vibe.acp.tools.base import BaseAcpTool
 from vibe.acp.tools.session_update import (
+    resolve_kind,
     tool_call_session_update,
     tool_result_session_update,
 )
@@ -122,6 +124,10 @@ from vibe.core.proxy_setup import (
     set_proxy_var,
     unset_proxy_var,
 )
+from vibe.core.session.saved_sessions import (
+    update_saved_session_title,
+    update_saved_session_title_at_path,
+)
 from vibe.core.session.session_loader import SessionLoader
 from vibe.core.skills.manager import SkillManager
 from vibe.core.telemetry.build_metadata import build_entrypoint_metadata
@@ -152,11 +158,22 @@ from vibe.core.utils import (
 
 logger = logging.getLogger("vibe")
 
+NON_INTERACTIVE_DISABLED_TOOLS = ["ask_user_question", "exit_plan_mode"]
+
 
 class ForkSessionParams(BaseModel):
     model_config = ConfigDict(extra="ignore", populate_by_name=True)
 
     message_id: str | None = Field(default=None, alias="messageId")
+
+
+class SessionSetTitleRequest(BaseModel):
+    model_config = ConfigDict(extra="ignore", str_strip_whitespace=True)
+
+    session_id: str = Field(
+        validation_alias=AliasChoices("session_id", "sessionId"), min_length=1
+    )
+    title: str = Field(min_length=1)
 
 
 class TelemetrySendNotification(BaseModel):
@@ -167,7 +184,20 @@ class TelemetrySendNotification(BaseModel):
     session_id: str = Field(validation_alias=AliasChoices("session_id", "sessionId"))
 
 
-_EVENT_DISPATCHERS: dict[str, Callable[[TelemetryClient, dict[str, Any]], None]] = {}
+def _dispatch_at_mention_inserted(
+    client: TelemetryClient, properties: dict[str, Any]
+) -> None:
+    client.send_at_mention_inserted(
+        nb_mentions=properties.get("nb_mentions", 0),
+        context_types=properties.get("context_types", {}),
+        file_extensions=properties.get("file_extensions"),
+        message_id=properties.get("message_id"),
+    )
+
+
+_EVENT_DISPATCHERS: dict[str, Callable[[TelemetryClient, dict[str, Any]], None]] = {
+    "vibe.at_mention_inserted": _dispatch_at_mention_inserted
+}
 
 
 def _resolved_user_message_id(client_message_id: str | None) -> str:
@@ -275,7 +305,7 @@ class VibeAcpAgentLoop(AcpAgent):
 
     def _load_config(self) -> VibeConfig:
         try:
-            config = VibeConfig.load(disabled_tools=["ask_user_question"])
+            config = VibeConfig.load(disabled_tools=NON_INTERACTIVE_DISABLED_TOOLS)
             config.tool_paths.extend(self._get_acp_tool_overrides())
             return config
         except MissingAPIKeyError as e:
@@ -301,8 +331,19 @@ class VibeAcpAgentLoop(AcpAgent):
             agent_loop.set_approval_callback(self._create_approval_callback(session.id))
 
         session.spawn(self._send_available_commands(session))
+        session.spawn(self._warm_up_agent_loop(agent_loop))
 
         return session
+
+    async def _warm_up_agent_loop(self, agent_loop: AgentLoop) -> None:
+        """Proactively await deferred init so `vibe.ready` telemetry is emitted
+        without waiting for the user's first prompt. Errors are swallowed here
+        and will resurface on the first `act()` call via `requires_init`.
+        """
+        try:
+            await agent_loop.wait_until_ready()
+        except Exception:
+            pass
 
     def _create_agent_loop(
         self, config: VibeConfig, agent_name: str, hook_config_result: Any = None
@@ -367,7 +408,7 @@ class VibeAcpAgentLoop(AcpAgent):
         )
 
     def _get_acp_tool_overrides(self) -> list[Path]:
-        overrides = ["todo"]
+        overrides = ["todo", "grep", "web_fetch", "web_search", "skill", "task"]
 
         if self.client_capabilities:
             if self.client_capabilities.terminal:
@@ -398,7 +439,15 @@ class VibeAcpAgentLoop(AcpAgent):
                 case ToolOption.ALLOW_ALWAYS:
                     session.agent_loop.approve_always(tool_name, required_permissions)
                     return (ApprovalResponse.YES, None)
+                case ToolOption.ALLOW_ALWAYS_PERMANENT:
+                    session.agent_loop.approve_always(
+                        tool_name, required_permissions, save_permanently=True
+                    )
+                    return (ApprovalResponse.YES, None)
                 case ToolOption.REJECT_ONCE:
+                    session.agent_loop.telemetry_client.send_user_cancelled_action(
+                        "reject_approval"
+                    )
                     return (
                         ApprovalResponse.NO,
                         "User rejected the tool call, provide an alternative plan",
@@ -450,6 +499,29 @@ class VibeAcpAgentLoop(AcpAgent):
         if session_id not in self.sessions:
             raise SessionNotFoundError(session_id)
         return self.sessions[session_id]
+
+    def _find_acp_session_by_vibe_session_id(
+        self, session_id: str
+    ) -> AcpSessionLoop | None:
+        for candidate in self.sessions.values():
+            if candidate.agent_loop.session_id == session_id:
+                return candidate
+
+        return None
+
+    def _load_session_logging_config(self) -> SessionLoggingConfig:
+        try:
+            return VibeConfig.load().session_logging
+        except MissingAPIKeyError:
+            try:
+                persisted_config = VibeConfig.get_persisted_config()
+                return SessionLoggingConfig.model_validate(
+                    persisted_config.get("session_logging", {})
+                )
+            except Exception as e:
+                raise ConfigurationError(str(e)) from e
+        except Exception as e:
+            raise ConfigurationError(str(e)) from e
 
     def _build_usage(self, session: AcpSessionLoop) -> Usage:
         stats = session.agent_loop.stats
@@ -625,7 +697,7 @@ class VibeAcpAgentLoop(AcpAgent):
     async def _reload_config(self, session: AcpSessionLoop) -> None:
         new_config = VibeConfig.load(
             tool_paths=session.agent_loop.config.tool_paths,
-            disabled_tools=["ask_user_question"],
+            disabled_tools=NON_INTERACTIVE_DISABLED_TOOLS,
         )
         await session.agent_loop.reload_with_initial_messages(base_config=new_config)
 
@@ -899,6 +971,7 @@ class VibeAcpAgentLoop(AcpAgent):
                     yield ToolCallProgress(
                         session_update="tool_call_update",
                         tool_call_id=event.tool_call_id,
+                        kind=resolve_kind(event.tool_name),
                         content=[
                             ContentToolCallContent(
                                 type="content",
@@ -907,6 +980,7 @@ class VibeAcpAgentLoop(AcpAgent):
                                 ),
                             )
                         ],
+                        field_meta={"tool_name": event.tool_name},
                     )
 
                 elif isinstance(event, CompactStartEvent):
@@ -925,27 +999,36 @@ class VibeAcpAgentLoop(AcpAgent):
         session = self._get_session(session_id)
         self.sessions.pop(session_id, None)
 
+        session.agent_loop.emit_session_closed_telemetry()
         await session.close()
         await self._close_agent_loop(session.agent_loop)
 
         return CloseSessionResponse()
+
+    async def emit_session_closed_for_active_sessions(self) -> None:
+        agent_loops = [session.agent_loop for session in self.sessions.values()]
+        for agent_loop in agent_loops:
+            agent_loop.telemetry_client._client = None
+            agent_loop.emit_session_closed_telemetry()
+        await asyncio.gather(
+            *(agent_loop.telemetry_client.aclose() for agent_loop in agent_loops),
+            return_exceptions=True,
+        )
 
     async def _close_agent_loop(self, agent_loop: AgentLoop) -> None:
         deferred_init_thread = agent_loop._deferred_init_thread
         if deferred_init_thread is not None and deferred_init_thread.is_alive():
             await asyncio.to_thread(deferred_init_thread.join)
 
-        backend_close = getattr(agent_loop.backend, "close", None)
-        if callable(backend_close):
-            close_result = backend_close()
-            if inspect.isawaitable(close_result):
-                await close_result
-
+        await agent_loop.aclose()
         await agent_loop.telemetry_client.aclose()
 
     @override
     async def cancel(self, session_id: str, **kwargs: Any) -> None:
         session = self._get_session(session_id)
+        session.agent_loop.telemetry_client.send_user_cancelled_action(
+            "interrupt_agent"
+        )
         await session.cancel_prompt()
 
     @override
@@ -1002,9 +1085,97 @@ class VibeAcpAgentLoop(AcpAgent):
     ) -> ResumeSessionResponse:
         raise NotImplementedMethodError("resume_session")
 
+    async def _emit_session_info_update(
+        self, session_id: str, *, title: str, updated_at: str | None
+    ) -> None:
+        update_kwargs: dict[str, Any] = {
+            "session_update": "session_info_update",
+            "title": title,
+        }
+        if updated_at is not None:
+            update_kwargs["updated_at"] = updated_at
+
+        await self.client.session_update(
+            session_id=session_id, update=SessionInfoUpdate(**update_kwargs)
+        )
+
+    async def _persist_live_session_title(
+        self, session: AcpSessionLoop, title: str
+    ) -> dict[str, Any] | None:
+        logger = session.agent_loop.session_logger
+        if not logger.enabled or logger.session_dir is None:
+            return None
+        if not logger.metadata_filepath.exists():
+            return None
+
+        try:
+            return await update_saved_session_title_at_path(logger.session_dir, title)
+        except ValueError as exc:
+            raise InternalError(
+                f"Failed to persist title update for session {logger.session_id}: {exc}"
+            ) from exc
+
+    def _set_live_session_title(self, session: AcpSessionLoop, title: str) -> None:
+        try:
+            session.agent_loop.session_logger.set_title(title)
+        except ValueError as exc:
+            raise InvalidRequestError(
+                f"Invalid ACP session title request: {exc}"
+            ) from exc
+
+    async def _handle_session_set_title(self, params: dict[str, Any]) -> dict[str, Any]:
+        try:
+            request = SessionSetTitleRequest.model_validate(params)
+        except ValidationError as exc:
+            raise InvalidRequestError(
+                f"Invalid ACP session title request: {exc}"
+            ) from exc
+
+        live_session = self.sessions.get(
+            request.session_id
+        ) or self._find_acp_session_by_vibe_session_id(request.session_id)
+        if live_session is None:
+            try:
+                metadata = await update_saved_session_title(
+                    request.session_id,
+                    request.title,
+                    self._load_session_logging_config(),
+                )
+            except ValueError as exc:
+                raise SessionNotFoundError(request.session_id) from exc
+
+            await self._emit_session_info_update(
+                request.session_id,
+                title=request.title,
+                updated_at=metadata.get("end_time"),
+            )
+            return {}
+
+        persisted_metadata = await self._persist_live_session_title(
+            live_session, request.title
+        )
+        self._set_live_session_title(live_session, request.title)
+        updated_at = (
+            persisted_metadata.get("end_time")
+            if persisted_metadata is not None
+            else (
+                live_session.agent_loop.session_logger.session_metadata.end_time
+                if live_session.agent_loop.session_logger.session_metadata is not None
+                else None
+            )
+        )
+
+        await self._emit_session_info_update(
+            live_session.id, title=request.title, updated_at=updated_at
+        )
+        return {}
+
     @override
     async def ext_method(self, method: str, params: dict) -> dict:
-        raise NotImplementedMethodError("ext_method")
+        if method == "session/set_title":
+            return await self._handle_session_set_title(params)
+
+        raise NotImplementedMethodError(method)
 
     @override
     async def ext_notification(self, method: str, params: dict) -> None:
@@ -1088,6 +1259,7 @@ class VibeAcpAgentLoop(AcpAgent):
 
         tool_call_id = str(uuid4())
         old_tokens = session.agent_loop.stats.context_tokens
+        old_session_id = session.agent_loop.session_id
         parts = text_prompt.strip().split(None, 1)
         cmd_args = parts[1] if len(parts) > 1 else ""
 
@@ -1108,6 +1280,8 @@ class VibeAcpAgentLoop(AcpAgent):
             old_context_tokens=old_tokens or 0,
             new_context_tokens=new_tokens or 0,
             summary_length=0,
+            old_session_id=old_session_id,
+            new_session_id=session.agent_loop.session_id,
             tool_call_id=tool_call_id,
         )
         await self.client.session_update(
@@ -1120,7 +1294,7 @@ class VibeAcpAgentLoop(AcpAgent):
         """Reload config from disk and reinitialize the agent loop."""
         new_config = VibeConfig.load(
             tool_paths=session.agent_loop.config.tool_paths,
-            disabled_tools=["ask_user_question"],
+            disabled_tools=NON_INTERACTIVE_DISABLED_TOOLS,
         )
         await session.agent_loop.reload_with_initial_messages(base_config=new_config)
 
@@ -1259,19 +1433,48 @@ class VibeAcpAgentLoop(AcpAgent):
         return await self._command_reply(session, DATA_RETENTION_MESSAGE, message_id)
 
 
+SESSION_CLOSED_FLUSH_TIMEOUT_SECONDS = 1.0
+
+
 def run_acp_server() -> None:
+    agent = VibeAcpAgentLoop()
+    install_sigterm_flush = TelemetryClient(config_getter=VibeConfig.load).is_active()
+    received_sigterm = False
+    previous_sigterm_handler = signal.getsignal(signal.SIGTERM)
+
+    def _handle_sigterm(_signum: int, _frame: Any) -> None:
+        nonlocal received_sigterm
+        received_sigterm = True
+        raise KeyboardInterrupt
+
+    if install_sigterm_flush:
+        signal.signal(signal.SIGTERM, _handle_sigterm)
     try:
         asyncio.run(
             run_agent(
-                agent=VibeAcpAgentLoop(),
+                agent=agent,
                 use_unstable_protocol=True,
                 observers=[acp_message_observer],
             )
         )
     except KeyboardInterrupt:
+        if received_sigterm:
+            signal.signal(signal.SIGTERM, previous_sigterm_handler)
+            try:
+                asyncio.run(
+                    asyncio.wait_for(
+                        agent.emit_session_closed_for_active_sessions(),
+                        timeout=SESSION_CLOSED_FLUSH_TIMEOUT_SECONDS,
+                    )
+                )
+            except (TimeoutError, Exception):
+                pass
         # This is expected when the server is terminated
         pass
     except Exception as e:
         # Log any unexpected errors
         print(f"ACP Agent Server error: {e}", file=sys.stderr)
         raise
+    finally:
+        if install_sigterm_flush:
+            signal.signal(signal.SIGTERM, previous_sigterm_handler)

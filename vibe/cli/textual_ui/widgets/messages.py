@@ -263,24 +263,110 @@ class InterruptMessage(Static):
             )
 
 
-class BashOutputMessage(Static):
-    def __init__(self, command: str, cwd: str, output: str, exit_code: int) -> None:
+class BashOutputMessage(SpinnerMixin, Static):
+    SPINNER_TYPE = SpinnerType.PULSE
+
+    def __init__(
+        self,
+        command: str,
+        cwd: str,
+        output: str = "",
+        exit_code: int = 0,
+        *,
+        pending: bool = False,
+    ) -> None:
         super().__init__()
+        self.init_spinner()
         self.add_class("bash-output-message")
         self._command = command
         self._cwd = cwd
         self._output = output.rstrip("\n")
         self._exit_code = exit_code
+        self._pending = pending
+        self._output_widget: NoMarkupStatic | None = None
+        self._output_container: Horizontal | None = None
+        self._prompt_widget: NonSelectableStatic | None = None
+        self._indicator_widget: Static | None = None
+
+    def _update_spinner_frame(self) -> None:
+        if not self._is_spinning or not self._prompt_widget:
+            return
+        self._prompt_widget.update(f"{self._spinner.next_frame()} ")
+
+    def on_mount(self) -> None:
+        if self._pending:
+            self.start_spinner_timer()
 
     def compose(self) -> ComposeResult:
-        status_class = "bash-success" if self._exit_code == 0 else "bash-error"
+        if self._pending:
+            status_class = "bash-pending"
+        elif self._exit_code != 0:
+            status_class = "bash-error"
+        else:
+            status_class = "bash-success"
         self.add_class(status_class)
+        prompt_text = f"{self._spinner.current_frame()} " if self._pending else "$ "
         with Horizontal(classes="bash-command-line"):
-            yield NonSelectableStatic("$ ", classes=f"bash-prompt {status_class}")
+            self._prompt_widget = NonSelectableStatic(
+                prompt_text, classes=f"bash-prompt {status_class}"
+            )
+            yield self._prompt_widget
             yield NoMarkupStatic(self._command, classes="bash-command")
-        with Horizontal(classes="bash-output-container"):
-            yield ExpandingBorder(classes="bash-output-border")
-            yield NoMarkupStatic(self._output, classes="bash-output")
+        if not self._pending:
+            self._output_container = Horizontal(classes="bash-output-container")
+            with self._output_container:
+                yield ExpandingBorder(classes="bash-output-border")
+                self._output_widget = NoMarkupStatic(
+                    self._output, classes="bash-output"
+                )
+                yield self._output_widget
+
+    async def _ensure_output_container(self) -> None:
+        if self._output_container is not None:
+            return
+        self._output_widget = NoMarkupStatic("", classes="bash-output")
+        self._output_container = Horizontal(
+            ExpandingBorder(classes="bash-output-border"),
+            self._output_widget,
+            classes="bash-output-container",
+        )
+        await self.mount(self._output_container)
+
+    async def append_output(self, text: str) -> None:
+        await self._ensure_output_container()
+        self._output += text
+        if self._output_widget:
+            self._output_widget.update(self._output.rstrip("\n"))
+
+    async def finish(self, exit_code: int, *, interrupted: bool = False) -> None:
+        self._exit_code = exit_code
+        self._pending = False
+        self.stop_spinning()
+        if self._prompt_widget:
+            self._prompt_widget.update("$ ")
+        if interrupted:
+            new_class = "bash-interrupted"
+        elif exit_code != 0:
+            new_class = "bash-error"
+        else:
+            new_class = "bash-success"
+        self.remove_class("bash-pending")
+        self.add_class(new_class)
+        if self._prompt_widget:
+            self._prompt_widget.remove_class("bash-pending")
+            self._prompt_widget.add_class(new_class)
+        if interrupted:
+            suffix = (
+                "\n(interrupted)"
+                if self._output and not self._output.endswith("\n")
+                else "(interrupted)"
+            )
+            self._output += suffix
+        if not self._output:
+            self._output = "(no output)"
+        await self._ensure_output_container()
+        if self._output_widget:
+            self._output_widget.update(self._output.rstrip("\n"))
 
 
 class ErrorMessage(Static):

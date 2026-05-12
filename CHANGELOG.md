@@ -5,6 +5,108 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.9.6] - 2026-05-11
+
+### Added
+
+- Syntax-highlighted file diffs for `write_file` and `search_replace` in the IDE agent webview
+- Spinner and loader for `!` (bang) command output
+- `prepare release` script can resume after resolving merge conflicts
+
+### Fixed
+
+- Strip wildcard suffix when persisting bash allowlist patterns
+- Build a combined SSL context for all outbound HTTPS requests
+- Hide non-interactive tools from the LLM in ACP and programmatic mode
+
+
+## [2.9.5] - 2026-05-06
+
+### Added
+
+- `/loop` command to run a prompt or slash command on a recurring interval
+- `default_agent` config setting
+- Telemetry instrumentation for the `teleport` command
+- Logging environment variables documented in `--help`
+
+### Changed
+
+- `enable_telemetry` now takes precedence over `enable_otel`
+
+### Fixed
+
+- Non-retryable errors raised by sub-activities now correctly stop the retry when the agent loop runs inside a Temporal activity (deepens the 2.9.4 fix to walk the exception cause chain)
+- Compacted session IDs displayed correctly
+- Reload the history file before writing so parallel instances don't clobber each other
+- `read_file` flagged as truncated when the limit is reached
+- CLI loader left-alignment
+- Default scroll sensitivity in the TUI restored
+- Loosened the "no git commit" constraint
+- Ensure `enable_telemetry` takes precedence over `enable_otel`
+
+
+## [2.9.4] - 2026-05-05
+
+### Added
+
+- `/rename` command to rename the current session
+- `feat: vibe.at_mention_inserted` telemetry event
+- "Always allow" tool permissions persist across sessions
+- Eager agent-loop warmup so `vibe.ready` telemetry fires sooner
+
+### Changed
+
+- `bash` (`!command`) bang commands run via async subprocess for better latency
+- Bumped `mistral` SDK to 2.4.4
+- Bumped `cryptography` to address upstream CVEs
+
+### Fixed
+
+- Preserve `non_retryable` flag on exceptions raised through `_chat` / `_chat_streaming`, so callers driving the agent loop from a Temporal activity can signal "do not retry"
+- `/clear` no longer chains `parent_session_id` to the previous session
+- `vibe.new_session` telemetry no longer fires when resuming a session
+
+### Removed
+
+- Windows ARM build artifacts (no longer published; required to bump `cryptography`)
+
+
+## [2.9.3] - 2026-04-30
+
+### Added
+
+### Changed
+
+### Fixed
+
+- Fix textual version
+
+### Removed
+
+
+## [2.9.2] - 2026-04-29
+
+### Fixed
+
+- Teleport surfaces the latest GitHub connection status while polling
+
+
+## [2.9.1] - 2026-04-29
+
+### Added
+
+- Connector OAuth authentication flow in `/mcp` menu
+- `ConfigPatch` operation types for Vibe Code
+- `extra_headers` field to `ProviderConfig`
+- Structured metadata on ACP tool results
+- `vibe.user_cancelled_action` ACP telemetry coverage
+- `vibe.new_session` telemetry event emitted whenever the session is reset
+
+### Changed
+
+- Migrated default model to `mistral-medium-3.5`
+
+
 ## [2.9.0] - 2026-04-28
 
 ### Added

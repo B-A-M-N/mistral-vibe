@@ -16,8 +16,12 @@ from vibe.core.telemetry.types import (
     AgentEntrypoint,
     EntrypointMetadata,
     TelemetryCallType,
+    TeleportCompletedPayload,
+    TeleportFailedPayload,
+    TeleportFailureStage,
 )
 from vibe.core.utils import get_server_url_from_api_base, get_user_agent
+from vibe.core.utils.http import build_ssl_context
 
 if TYPE_CHECKING:
     from vibe.core.agent_loop import ToolDecision
@@ -63,7 +67,7 @@ class TelemetryClient:
     def _get_mistral_provider_and_api_key(self) -> tuple[ProviderConfig, str] | None:
         try:
             provider = self._config_getter().get_mistral_provider()
-        except ValueError:
+        except Exception:
             return None
         if provider is None:
             return None
@@ -77,7 +81,7 @@ class TelemetryClient:
         """Check if telemetry is enabled in the current config."""
         try:
             return self._config_getter().enable_telemetry
-        except ValueError:
+        except Exception:
             return False
 
     def is_active(self) -> bool:
@@ -89,6 +93,7 @@ class TelemetryClient:
             self._client = httpx.AsyncClient(
                 timeout=httpx.Timeout(5.0),
                 limits=httpx.Limits(max_keepalive_connections=5, max_connections=10),
+                verify=build_ssl_context(),
             )
         return self._client
 
@@ -270,6 +275,9 @@ class TelemetryClient:
         }
         self.send_telemetry_event("vibe.new_session", payload)
 
+    def send_session_closed(self) -> None:
+        self.send_telemetry_event("vibe.session_closed", {})
+
     def send_onboarding_api_key_added(self) -> None:
         self.send_telemetry_event(
             "vibe.onboarding_api_key_added", {"version": __version__}
@@ -300,9 +308,57 @@ class TelemetryClient:
         payload = {"init_duration_ms": init_duration_ms}
         self.send_telemetry_event("vibe.ready", payload)
 
+    def send_at_mention_inserted(
+        self,
+        *,
+        nb_mentions: int,
+        context_types: dict[str, int],
+        file_extensions: dict[str, int] | None,
+        message_id: str | None,
+    ) -> None:
+        payload: dict[str, Any] = {
+            "nb_mentions": nb_mentions,
+            "context_types": context_types,
+            "file_extensions": file_extensions,
+            "message_id": message_id,
+        }
+        self.send_telemetry_event("vibe.at_mention_inserted", payload)
+
     def send_user_rating_feedback(self, rating: int, model: str) -> None:
         self.send_telemetry_event(
             "vibe.user_rating_feedback",
             {"rating": rating, "version": __version__, "model": model},
             correlation_id=self.last_correlation_id,
         )
+
+    def send_teleport_completed(
+        self,
+        *,
+        push_required: bool,
+        github_auth_required: bool,
+        nb_session_messages: int,
+    ) -> None:
+        payload: TeleportCompletedPayload = {
+            "push_required": push_required,
+            "github_auth_required": github_auth_required,
+            "nb_session_messages": nb_session_messages,
+        }
+        self.send_telemetry_event("vibe.teleport_completed", dict(payload))
+
+    def send_teleport_failed(
+        self,
+        *,
+        stage: TeleportFailureStage,
+        error_class: str,
+        push_required: bool,
+        github_auth_required: bool,
+        nb_session_messages: int,
+    ) -> None:
+        payload: TeleportFailedPayload = {
+            "stage": stage,
+            "error_class": error_class,
+            "push_required": push_required,
+            "github_auth_required": github_auth_required,
+            "nb_session_messages": nb_session_messages,
+        }
+        self.send_telemetry_event("vibe.teleport_failed", dict(payload))

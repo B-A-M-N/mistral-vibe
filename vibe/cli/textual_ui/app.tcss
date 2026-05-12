@@ -406,12 +406,20 @@ Markdown {
     width: auto;
     height: auto;
 
+    &.bash-pending {
+        color: $foreground;
+    }
+
     &.bash-success {
         color: ansi_green;
     }
 
     &.bash-error {
         color: ansi_red;
+    }
+
+    &.bash-interrupted {
+        color: ansi_yellow;
     }
 }
 
@@ -691,7 +699,7 @@ StatusMessage {
 
 }
 
-#config-app, #voice-app, #mcp-app {
+#config-app, #voice-app, #mcp-app, #connectorauth-app {
     width: 100%;
     height: auto;
     background: transparent;
@@ -700,7 +708,7 @@ StatusMessage {
     margin: 0;
 }
 
-#config-content, #voice-content, #mcp-content {
+#config-content, #voice-content, #mcp-content, #connectorauth-content {
     width: 100%;
     height: auto;
 }
@@ -711,14 +719,18 @@ StatusMessage {
     color: ansi_blue;
 }
 
-#config-options, #mcp-options {
+#config-options, #mcp-options, #connectorauth-options {
     width: 100%;
     max-height: 50vh;
     border: none;
 }
 
-#config-options:focus, #mcp-options:focus {
+#config-options:focus, #mcp-options:focus, #connectorauth-options:focus {
     border: none;
+}
+
+#connectorauth-detail {
+    margin: 1 0;
 }
 
 .settings-help {
@@ -782,7 +794,7 @@ StatusMessage {
 .approval-title {
     height: auto;
     text-style: bold;
-    color: ansi_yellow;
+    color: ansi_bright_yellow;
 }
 
 .approval-tool-info-container {
@@ -804,6 +816,11 @@ StatusMessage {
 .approval-option {
     height: auto;
     color: ansi_default;
+    margin-bottom: 1;
+
+    &:last-of-type {
+        margin-bottom: 0;
+    }
 }
 
 .approval-cursor-selected {
@@ -813,14 +830,14 @@ StatusMessage {
     }
 
     &.approval-option-no {
-        color: ansi_red;
+        color: ansi_bright_red;
         text-style: bold;
     }
 }
 
 .approval-option-selected {
     &.approval-option-yes {
-        color: ansi_green;
+        color: ansi_white;
     }
 
     &.approval-option-no {
@@ -835,7 +852,7 @@ StatusMessage {
 
 .approval-description {
     height: auto;
-    color: ansi_default;
+    color: ansi_bright_black;
 }
 
 .code-block {
@@ -967,7 +984,7 @@ NarratorStatus {
     height: auto;
     background: transparent;
     padding: 0;
-    margin: 0 0 0 1;
+    margin: 0;
 }
 
 #banner-container {

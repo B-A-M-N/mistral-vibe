@@ -128,6 +128,11 @@ class CommandRegistry:
                 description="Browse and resume past sessions",
                 handler="_show_session_picker",
             ),
+            "rename": Command(
+                aliases=frozenset(["/rename"]),
+                description="Rename the current session",
+                handler="_rename_session",
+            ),
             "mcp": Command(
                 aliases=frozenset(["/mcp", "/connectors"]),
                 description=(
@@ -155,6 +160,14 @@ class CommandRegistry:
                 aliases=frozenset(["/rewind"]),
                 description="Rewind to a previous message",
                 handler="_start_rewind_mode",
+            ),
+            "loop": Command(
+                aliases=frozenset(["/loop"]),
+                description=(
+                    "Schedule a recurring prompt. "
+                    "Use `/loop <interval> <prompt>`, `/loop list`, or `/loop cancel <id|all>`"
+                ),
+                handler="_loop_command",
             ),
             "data-retention": Command(
                 aliases=frozenset(["/data-retention"]),
@@ -225,7 +238,7 @@ class CommandRegistry:
             "- `Ctrl+C` Quit (or clear input if text present)",
             "- `Ctrl+G` Edit input in external editor",
             "- `Ctrl+O` Toggle tool output view",
-            "- `Shift+Tab` Toggle auto-approve mode",
+            "- `Shift+Tab` Cycle through agents (default, plan, ...)",
             f"- `{ALT_KEY}+↑↓` / `Ctrl+P/N` Rewind to previous/next message",
             "",
             "### Special Features",

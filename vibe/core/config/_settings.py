@@ -25,6 +25,7 @@ from pydantic_settings import (
 )
 import tomli_w
 
+from vibe.core.agents.models import BuiltinAgentName
 from vibe.core.config.harness_files import get_harness_files_manager
 from vibe.core.logger import logger
 from vibe.core.paths import GLOBAL_ENV_FILE, SESSION_LOG_DIR
@@ -32,6 +33,12 @@ from vibe.core.prompts import SystemPrompt
 from vibe.core.types import Backend
 from vibe.core.utils import get_server_url_from_api_base
 from vibe.core.utils.io import read_safe
+
+
+def _strip_bash_pattern_wildcard(pattern: str) -> str:
+    if pattern.endswith(" *"):
+        return pattern[:-2]
+    return pattern
 
 
 def deep_update(
@@ -173,6 +180,7 @@ class ProviderConfig(BaseModel):
     reasoning_field_name: str = "reasoning_content"
     project_id: str = ""
     region: str = ""
+    extra_headers: dict[str, str] = Field(default_factory=dict)
 
     def _is_legacy_mistral_provider_without_backend(self) -> bool:
         return (
@@ -331,8 +339,6 @@ MCPServer = Annotated[
 
 
 class ConnectorConfig(BaseModel):
-    """Per-connector settings persisted in config.toml under ``[[connectors]]``."""
-
     name: str = Field(description="Normalized connector alias to match against.")
     disabled: bool = Field(
         default=False,
@@ -434,9 +440,11 @@ DEFAULT_MODELS = [
     ModelConfig(
         name="mistral-vibe-cli-latest",
         provider="mistral",
-        alias="devstral-2",
-        input_price=0.4,
-        output_price=2.0,
+        alias="mistral-medium-3.5",
+        temperature=1.0,
+        input_price=1.5,
+        output_price=7.5,
+        thinking="high",
     ),
     ModelConfig(
         name="devstral-small-latest",
@@ -508,6 +516,7 @@ class VibeConfig(BaseSettings):
     include_prompt_detail: bool = True
     enable_update_checks: bool = True
     enable_auto_update: bool = True
+    enable_source_manifest_snapshots: bool = True
     enable_notifications: bool = True
     api_timeout: float = 720.0
     auto_compact_threshold: int = 200_000
@@ -607,6 +616,15 @@ class VibeConfig(BaseSettings):
         default_factory=list,
         description=(
             "A list of opt-in builtin agent names that have been explicitly installed."
+        ),
+    )
+    default_agent: str = Field(
+        default=BuiltinAgentName.DEFAULT,
+        description=(
+            "Agent profile to use when no --agent flag is passed in interactive "
+            "mode. Builtin: default, plan, accept-edits, auto-approve. "
+            "Ignored in programmatic mode (-p/--prompt), which falls back to "
+            "auto-approve when --agent is not provided."
         ),
     )
     skill_paths: list[Path] = Field(
@@ -934,9 +952,23 @@ class VibeConfig(BaseSettings):
             ]
         type(self).save_updates({"models": models})
 
+    def add_tool_allowlist_patterns(self, tool_name: str, patterns: list[str]) -> None:
+        if tool_name == "bash":
+            patterns = [_strip_bash_pattern_wildcard(p) for p in patterns]
+        current_allowlist: list[str] = list(
+            self.tools.get(tool_name, {}).get("allowlist", [])
+        )
+        new_patterns = [p for p in patterns if p not in current_allowlist]
+        if not new_patterns:
+            return
+        merged = sorted(current_allowlist + new_patterns)
+        self.save_updates({"tools": {tool_name: {"allowlist": merged}}})
+        if tool_name not in self.tools:
+            self.tools[tool_name] = {}
+        self.tools[tool_name]["allowlist"] = merged
+
     @classmethod
     def get_persisted_config(cls) -> dict[str, Any]:
-        """Return the raw config as persisted in the TOML file (no profile merging)."""
         return TomlFileSettingsSource(cls).toml_data
 
     @classmethod
@@ -944,8 +976,24 @@ class VibeConfig(BaseSettings):
         if not get_harness_files_manager().persist_allowed:
             return
         current_config = TomlFileSettingsSource(cls).toml_data
+        before_toml = (
+            tomli_w.dumps(_to_toml_document(current_config)) if current_config else ""
+        )
         merged_config = deep_update(current_config, updates)
         cls.dump_config(merged_config)
+        if not cls.model_validate(merged_config).enable_source_manifest_snapshots:
+            return
+        try:
+            from vibe.core.paths import SOURCE_MANIFESTS_DIR
+            from vibe.core.source_manifest.manager import SourceManifestManager
+
+            after_toml = tomli_w.dumps(_to_toml_document(merged_config))
+            mgr = SourceManifestManager(SOURCE_MANIFESTS_DIR.path)
+            config_path = str(mgr._manifests_dir / "config-hook")
+            mgr.record_config_change(config_path, before_toml, after_toml)
+            mgr.save_manifest(trigger="config_change")
+        except Exception as exc:
+            logger.debug("Source manifest config recording failed: %s", exc)
 
     @classmethod
     def dump_config(cls, config: dict[str, Any]) -> None:
@@ -973,14 +1021,39 @@ class VibeConfig(BaseSettings):
         except (FileNotFoundError, tomllib.TOMLDecodeError, OSError):
             return
 
+        changed = False
+
         bash_tools = data.get("tools", {}).get("bash", {})
         allowlist = bash_tools.get("allowlist")
-        if allowlist is None or "find" in allowlist:
-            return
+        if allowlist is not None and "find" not in allowlist:
+            allowlist.append("find")
+            allowlist.sort()
+            changed = True
 
-        allowlist.append("find")
-        allowlist.sort()
-        cls.dump_config(data)
+        if allowlist is not None and any(p.endswith(" *") for p in allowlist):
+            stripped = [_strip_bash_pattern_wildcard(p) for p in allowlist]
+            deduped = sorted(set(stripped))
+            bash_tools["allowlist"] = deduped
+            changed = True
+
+        for model in data.get("models", []):
+            if (
+                model.get("name") == "mistral-vibe-cli-latest"
+                and model.get("alias") == "devstral-2"
+            ):
+                model["alias"] = "mistral-medium-3.5"
+                model["temperature"] = 1.0
+                model["input_price"] = 1.5
+                model["output_price"] = 7.5
+                model["thinking"] = "high"
+                changed = True
+
+        if data.get("active_model") == "devstral-2":
+            data["active_model"] = "mistral-medium-3.5"
+            changed = True
+
+        if changed:
+            cls.dump_config(data)
 
     @classmethod
     def load(cls, **overrides: Any) -> VibeConfig:

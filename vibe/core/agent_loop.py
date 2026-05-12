@@ -34,6 +34,7 @@ from vibe.core.llm.format import (
     ResolvedToolCall,
 )
 from vibe.core.llm.types import BackendLike
+from vibe.core.logger import logger
 from vibe.core.middleware import (
     CHAT_AGENT_EXIT,
     CHAT_AGENT_REMINDER,
@@ -66,6 +67,9 @@ from vibe.core.telemetry.types import (
     TelemetryCallType,
     TelemetryRequestMetadata,
 )
+from vibe.core.teleport.errors import ServiceTeleportError
+from vibe.core.teleport.telemetry import TeleportTelemetryTracker
+from vibe.core.teleport.types import TeleportCompleteEvent
 from vibe.core.tools.base import (
     BaseTool,
     InvokeContext,
@@ -169,6 +173,22 @@ def _is_context_too_long_error(e: Exception) -> bool:
         return e.is_context_too_long
     if isinstance(e, RuntimeError) and isinstance(e.__cause__, BackendError):
         return e.__cause__.is_context_too_long
+    return False
+
+
+def _is_non_retryable_error(e: BaseException) -> bool:
+    # Detect Temporal-style ``non_retryable`` flag without importing temporalio.
+    # Walks ``__cause__`` so an ``ActivityError`` whose cause is a non-retryable
+    # ``ApplicationError`` is detected too — that's what callers driving the
+    # agent loop from a Temporal activity will see when a sub-activity has
+    # already failed terminally.
+    seen: set[int] = set()
+    current: BaseException | None = e
+    while current is not None and id(current) not in seen:
+        if getattr(current, "non_retryable", False):
+            return True
+        seen.add(id(current))
+        current = current.__cause__
     return False
 
 
@@ -451,6 +471,10 @@ class AgentLoop:
                         session_pattern=rp.session_pattern,
                     )
                 )
+            if save_permanently:
+                self.config.add_tool_allowlist_patterns(
+                    tool_name, [rp.session_pattern for rp in required_permissions]
+                )
         else:
             self.set_tool_permission(
                 tool_name, ToolPermission.ALWAYS, save_permanently=save_permanently
@@ -492,6 +516,13 @@ class AgentLoop:
 
     def emit_ready_telemetry(self, init_duration_ms: int) -> None:
         self.telemetry_client.send_ready(init_duration_ms=init_duration_ms)
+
+    def emit_session_closed_telemetry(self) -> None:
+        self.telemetry_client.send_session_closed()
+
+    async def aclose(self) -> None:
+        with contextlib.suppress(Exception):
+            await self.backend.__aexit__(None, None, None)
 
     def _create_connector_registry(self) -> ConnectorRegistry | None:
         if not connectors_enabled():
@@ -581,16 +612,25 @@ class AgentLoop:
     async def teleport_to_vibe_code(
         self, prompt: str | None
     ) -> AsyncGenerator[TeleportYieldEvent, TeleportPushResponseEvent | None]:
-        from vibe.core.teleport.errors import ServiceTeleportError
         from vibe.core.teleport.nuage import TeleportSession
 
+        session_messages = [
+            msg.model_dump(exclude_none=True) for msg in self.messages[1:]
+        ]
+        telemetry_tracker = TeleportTelemetryTracker(
+            telemetry_client=self.telemetry_client,
+            nb_session_messages=len(session_messages),
+            stage="no_history"
+            if prompt is None and not session_messages
+            else "git_check",
+        )
         session = TeleportSession(
             metadata={
                 "agent": self.agent_profile.name,
                 "model": self.config.active_model,
                 "stats": self.stats.model_dump(),
             },
-            messages=[msg.model_dump(exclude_none=True) for msg in self.messages[1:]],
+            messages=session_messages,
         )
         try:
             async with self.teleport_service:
@@ -599,12 +639,23 @@ class AgentLoop:
                 while True:
                     try:
                         event = await gen.asend(response)
+                        telemetry_tracker.record_event(event)
+                        if isinstance(event, TeleportCompleteEvent):
+                            telemetry_tracker.send_success()
                         response = yield event
                     except StopAsyncIteration:
                         break
         except ServiceTeleportError as e:
+            telemetry_tracker.record_service_error(e)
             raise TeleportError(str(e)) from e
+        except (asyncio.CancelledError, GeneratorExit):
+            telemetry_tracker.record_cancelled()
+            raise
+        except Exception as e:
+            telemetry_tracker.record_unexpected_error(e)
+            raise
         finally:
+            telemetry_tracker.send_failure_if_needed()
             self._teleport_service = None
 
     def _setup_middleware(self) -> None:
@@ -625,7 +676,13 @@ class AgentLoop:
             ReadOnlyAgentMiddleware(
                 lambda: self.agent_profile,
                 BuiltinAgentName.PLAN,
-                lambda: make_plan_agent_reminder(self._plan_session.plan_file_path_str),
+                lambda: make_plan_agent_reminder(
+                    self._plan_session.plan_file_path_str,
+                    has_ask_user_question="ask_user_question"
+                    in self.tool_manager.available_tools,
+                    has_exit_plan_mode="exit_plan_mode"
+                    in self.tool_manager.available_tools,
+                ),
                 PLAN_AGENT_EXIT,
             )
         )
@@ -698,6 +755,8 @@ class AgentLoop:
                     old_context_tokens=old_tokens,
                     new_context_tokens=new_tokens,
                     summary_length=len(summary),
+                    old_session_id=old_session_id,
+                    new_session_id=self.session_id,
                 )
 
             case MiddlewareAction.CONTINUE:
@@ -727,10 +786,9 @@ class AgentLoop:
         self, provider: ProviderConfig | None = None
     ) -> dict[str, str]:
         provider = self.config.get_active_provider() if provider is None else provider
-        headers: dict[str, str] = {
-            "user-agent": get_user_agent(provider.backend),
-            "x-affinity": self.session_id,
-        }
+        headers: dict[str, str] = {**provider.extra_headers}
+        headers["user-agent"] = get_user_agent(provider.backend)
+        headers["x-affinity"] = self.session_id
         return headers
 
     async def _conversation_loop(
@@ -983,6 +1041,8 @@ class AgentLoop:
             if result_model is None:
                 raise ToolError("Tool did not yield a result")
 
+            self._record_tool_manifest(tool_instance, tool_call, result_model)
+
             result_dict = result_model.model_dump()
             text = "\n".join(f"{k}: {v}" for k, v in result_dict.items())
             extra = tool_instance.get_result_extra(result_model)
@@ -1019,6 +1079,44 @@ class AgentLoop:
             else:
                 self.stats.tool_calls_failed += 1
             yield self._tool_failure_event(tool_call, error_msg, decision, span=span)
+
+    def _record_tool_manifest(
+        self,
+        tool_instance: BaseTool,
+        tool_call: ResolvedToolCall,
+        result_model: BaseModel,
+    ) -> None:
+        try:
+            from vibe.core.paths import SOURCE_MANIFESTS_DIR
+            from vibe.core.source_manifest.manager import SourceManifestManager
+
+            cfg = self.config
+            if not cfg.enable_source_manifest_snapshots:
+                return
+
+            mgr = SourceManifestManager(SOURCE_MANIFESTS_DIR.path)
+            tool_name = tool_instance.get_name()
+
+            if tool_name == "write_file":
+                content = getattr(result_model, "content", None)
+                path = getattr(result_model, "path", None)
+                if content is not None and path is not None:
+                    mgr.record_write(path, content.encode("utf-8"), tool_name)
+                    mgr.save_manifest(trigger="tool_call")
+
+            elif tool_name == "search_replace":
+                file_path = getattr(result_model, "file", None)
+                content_str = getattr(result_model, "content", None)
+                if file_path is not None and content_str is not None:
+                    from vibe.core.tools.builtins.search_replace import SearchReplace
+
+                    blocks = SearchReplace._parse_search_replace_blocks(content_str)
+                    pairs = [{"search": s, "replace": r} for s, r in blocks]
+                    post_content = Path(file_path).read_bytes()
+                    mgr.record_patch(file_path, pairs, post_content, tool_name)
+                    mgr.save_manifest(trigger="tool_call")
+        except Exception as exc:
+            logger.debug("Source manifest recording failed: %s", exc)
 
     async def _handle_tool_calls(
         self, resolved: ResolvedMessage
@@ -1200,6 +1298,8 @@ class AgentLoop:
                 raise RateLimitError(provider.name, active_model.name) from e
             if _is_context_too_long_error(e):
                 raise ContextTooLongError(provider.name, active_model.name) from e
+            if _is_non_retryable_error(e):
+                raise
 
             raise RuntimeError(
                 f"API error from {provider.name} (model: {active_model.name}): {e}"
@@ -1276,6 +1376,8 @@ class AgentLoop:
                 raise RateLimitError(provider.name, active_model.name) from e
             if _is_context_too_long_error(e):
                 raise ContextTooLongError(provider.name, active_model.name) from e
+            if _is_non_retryable_error(e):
+                raise
 
             raise RuntimeError(
                 f"API error from {provider.name} (model: {active_model.name}): {e}"
@@ -1381,8 +1483,9 @@ class AgentLoop:
                     responded_ids: set[str] = set()
                     j = i + 1
                     while j < len(self.messages) and self.messages[j].role == "tool":
-                        if self.messages[j].tool_call_id:
-                            responded_ids.add(self.messages[j].tool_call_id)
+                        tool_call_id = self.messages[j].tool_call_id
+                        if tool_call_id is not None:
+                            responded_ids.add(tool_call_id)
                         j += 1
 
                     if len(responded_ids) < expected_responses:
@@ -1415,14 +1518,17 @@ class AgentLoop:
 
             i += 1
 
-    def _reset_session(self) -> None:
+    def _reset_session(self, keep_parent: bool = True) -> None:
         old_session_id = self.session_id
+        self.emit_session_closed_telemetry()
         suffix = extract_suffix(self.session_id)
         self.session_id = generate_session_id(suffix=suffix)
-        self.parent_session_id = old_session_id
+        parent_session_id = old_session_id if keep_parent else None
+        self.parent_session_id = parent_session_id
         self.session_logger.reset_session(
-            self.session_id, parent_session_id=old_session_id
+            self.session_id, parent_session_id=parent_session_id
         )
+        self.emit_new_session_telemetry()
 
     async def fork(self, message_id: str | None = None) -> AgentLoop:
         messages = self._messages_for_fork(message_id)
@@ -1500,7 +1606,7 @@ class AgentLoop:
 
         self.middleware_pipeline.reset()
         self.tool_manager.reset_all()
-        self._reset_session()
+        self._reset_session(keep_parent=False)
 
     @requires_init
     async def compact(self, extra_instructions: str = "") -> str:
@@ -1606,7 +1712,12 @@ class AgentLoop:
             self._base_config = base_config
             self.agent_manager.invalidate_config()
 
-        self.backend = self.backend_factory()
+        old_backend = self.backend
+        new_backend = self.backend_factory()
+        self.backend = new_backend
+        if new_backend is not old_backend:
+            with contextlib.suppress(Exception):
+                await old_backend.__aexit__(None, None, None)
 
         if max_turns is not None:
             self._max_turns = max_turns

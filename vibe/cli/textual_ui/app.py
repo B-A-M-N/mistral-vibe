@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import codecs
 from collections.abc import AsyncGenerator
 from contextlib import aclosing
 from dataclasses import dataclass
@@ -9,9 +10,9 @@ import gc
 import os
 from pathlib import Path
 import signal
-import subprocess
 import time
 from typing import Any, ClassVar, assert_never, cast
+from uuid import uuid4
 from weakref import WeakKeyDictionary
 import webbrowser
 
@@ -50,6 +51,7 @@ from vibe.cli.textual_ui.notifications import (
 )
 from vibe.cli.textual_ui.quit_manager import QuitManager
 from vibe.cli.textual_ui.remote import RemoteSessionManager, is_progress_event
+from vibe.cli.textual_ui.scheduled_loop_runner import ScheduledLoopRunner
 from vibe.cli.textual_ui.session_exit import print_session_resume_message
 from vibe.cli.textual_ui.widgets.approval_app import ApprovalApp
 from vibe.cli.textual_ui.widgets.banner.banner import Banner
@@ -57,6 +59,7 @@ from vibe.cli.textual_ui.widgets.chat_input import ChatInputContainer
 from vibe.cli.textual_ui.widgets.chat_input.text_area import ChatTextArea
 from vibe.cli.textual_ui.widgets.compact import CompactMessage
 from vibe.cli.textual_ui.widgets.config_app import ConfigApp
+from vibe.cli.textual_ui.widgets.connector_auth_app import ConnectorAuthApp
 from vibe.cli.textual_ui.widgets.context_progress import ContextProgress, TokenState
 from vibe.cli.textual_ui.widgets.debug_console import DebugConsole
 from vibe.cli.textual_ui.widgets.feedback_bar import FeedbackBar
@@ -120,6 +123,7 @@ from vibe.core.agent_loop import AgentLoop, TeleportError
 from vibe.core.agents import AgentProfile
 from vibe.core.audio_player.audio_player import AudioPlayer
 from vibe.core.audio_recorder import AudioRecorder
+from vibe.core.autocompletion.path_prompt import build_path_prompt_payload
 from vibe.core.autocompletion.path_prompt_adapter import render_path_prompt
 from vibe.core.config import VibeConfig
 from vibe.core.data_retention import DATA_RETENTION_MESSAGE
@@ -134,8 +138,10 @@ from vibe.core.session.resume_sessions import (
     list_remote_resume_sessions,
     short_session_id,
 )
+from vibe.core.session.saved_sessions import update_saved_session_title_at_path
 from vibe.core.session.session_loader import SessionLoader
 from vibe.core.skills.manager import SkillManager
+from vibe.core.teleport.telemetry import send_teleport_early_failure_telemetry
 from vibe.core.teleport.types import (
     TeleportAuthCompleteEvent,
     TeleportAuthRequiredEvent,
@@ -198,6 +204,7 @@ class BottomApp(StrEnum):
 
     Approval = auto()
     Config = auto()
+    ConnectorAuth = auto()
     Input = auto()
     MCP = auto()
     ModelPicker = auto()
@@ -292,6 +299,7 @@ class StartupOptions:
     initial_prompt: str | None = None
     teleport_on_start: bool = False
     show_resume_picker: bool = False
+    is_resuming_session: bool = False
 
 
 class VibeApp(App):  # noqa: PLR0904
@@ -333,7 +341,6 @@ class VibeApp(App):  # noqa: PLR0904
         **kwargs: Any,
     ) -> None:
         super().__init__(**kwargs)
-        self.scroll_sensitivity_y = 1.0
         self.agent_loop = agent_loop
         self._plan_info: PlanInfo | None = None
         self._voice_manager: VoiceManagerPort = (
@@ -347,6 +354,7 @@ class VibeApp(App):  # noqa: PLR0904
         self._agent_running = False
         self._interrupt_requested = False
         self._agent_task: asyncio.Task | None = None
+        self._bash_task: asyncio.Task | None = None
         self._remote_manager = RemoteSessionManager()
 
         self._loading_widget: LoadingWidget | None = None
@@ -372,12 +380,7 @@ class VibeApp(App):  # noqa: PLR0904
         self._update_cache_repository = update_cache_repository
         self._current_version = current_version
         self._plan_offer_gateway = plan_offer_gateway
-        opts = startup or StartupOptions()
-        self._initial_prompt = opts.initial_prompt
-        self._teleport_on_start = (
-            opts.teleport_on_start and self.agent_loop.base_config.vibe_code_enabled
-        )
-        self._show_resume_picker = opts.show_resume_picker
+        self._configure_startup_options(startup)
         self._last_escape_time: float | None = None
         self._quit_manager = QuitManager(self)
         self._banner: Banner | None = None
@@ -395,7 +398,26 @@ class VibeApp(App):  # noqa: PLR0904
         self._rewind_mode = False
         self._rewind_highlighted_widget: UserMessage | None = None
         self._fatal_init_error = False
+        self._force_quit_task: asyncio.Task[None] | None = None
         self.commands = self._build_command_registry()
+        self._loop_runner = ScheduledLoopRunner(
+            self.agent_loop.session_logger,
+            can_fire=lambda: (
+                not self._agent_running and self._current_bottom_app == BottomApp.Input
+            ),
+            fire=self._handle_user_message,
+            mount=self._mount_and_scroll,
+            tools_collapsed=lambda: self._tools_collapsed,
+        )
+
+    def _configure_startup_options(self, startup: StartupOptions | None) -> None:
+        opts = startup or StartupOptions()
+        self._initial_prompt = opts.initial_prompt
+        self._teleport_on_start = (
+            opts.teleport_on_start and self.agent_loop.base_config.vibe_code_enabled
+        )
+        self._show_resume_picker = opts.show_resume_picker
+        self._is_resuming_session = opts.is_resuming_session
 
     @property
     def config(self) -> VibeConfig:
@@ -493,9 +515,12 @@ class VibeApp(App):  # noqa: PLR0904
         await self._resolve_plan()
         await self._show_dangerous_directory_warning()
         await self._resume_history_from_messages()
+        self._loop_runner.restore_from_session()
+        self._loop_runner.start()
         await self._check_and_show_whats_new()
         self._schedule_update_notification()
-        self.agent_loop.emit_new_session_telemetry()
+        if not self._is_resuming_session:
+            self.agent_loop.emit_new_session_telemetry()
 
         self.call_after_refresh(self._refresh_banner)
         self._show_hook_config_issues_once()
@@ -584,11 +609,15 @@ class VibeApp(App):  # noqa: PLR0904
         input_widget = self.query_one(ChatInputContainer)
         input_widget.value = ""
 
+        if self._bash_task and not self._bash_task.done():
+            self._bash_task.cancel()
+            self._bash_task = None
+
         if self._agent_running:
             await self._interrupt_agent_loop()
 
         if value.startswith("!"):
-            await self._handle_bash_command(value[1:])
+            self._bash_task = asyncio.create_task(self._handle_bash_command(value[1:]))
             return
 
         if value.startswith("&") and self.commands.has_command("teleport"):
@@ -613,6 +642,16 @@ class VibeApp(App):  # noqa: PLR0904
         self, message: ApprovalApp.ApprovalGrantedAlwaysTool
     ) -> None:
         self.agent_loop.approve_always(message.tool_name, message.required_permissions)
+
+        if self._pending_approval and not self._pending_approval.done():
+            self._pending_approval.set_result((ApprovalResponse.YES, None))
+
+    async def on_approval_app_approval_granted_always_permanent(
+        self, message: ApprovalApp.ApprovalGrantedAlwaysPermanent
+    ) -> None:
+        self.agent_loop.approve_always(
+            message.tool_name, message.required_permissions, save_permanently=True
+        )
 
         if self._pending_approval and not self._pending_approval.done():
             self._pending_approval.set_result((ApprovalResponse.YES, None))
@@ -808,6 +847,27 @@ class VibeApp(App):  # noqa: PLR0904
         self.query_one(MCPApp).refresh_index()
         self._refresh_banner()
 
+    async def on_mcpapp_connector_auth_requested(
+        self, message: MCPApp.ConnectorAuthRequested
+    ) -> None:
+        await self._switch_to_input_app()
+        await self._switch_from_input(
+            ConnectorAuthApp(
+                connector_name=message.connector_name,
+                connector_registry=message.connector_registry,
+                tool_manager=message.tool_manager,
+            )
+        )
+
+    async def on_connector_auth_app_connector_auth_closed(
+        self, message: ConnectorAuthApp.ConnectorAuthClosed
+    ) -> None:
+        if message.refreshed:
+            await self.agent_loop.refresh_system_prompt()
+            self._refresh_banner()
+        await self._switch_to_input_app()
+        await self._show_mcp(cmd_args=message.connector_name)
+
     async def on_proxy_setup_app_proxy_setup_closed(
         self, message: ProxySetupApp.ProxySetupClosed
     ) -> None:
@@ -882,6 +942,40 @@ class VibeApp(App):  # noqa: PLR0904
         await self._handle_user_message(prompt)
         return True
 
+    @staticmethod
+    async def _bash_read_stream(
+        stream: asyncio.StreamReader | None,
+        parts: list[str],
+        bash_msg: BashOutputMessage,
+    ) -> None:
+        if not stream:
+            return
+        decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        while True:
+            chunk = await stream.read(4096)
+            if not chunk:
+                break
+            text = decoder.decode(chunk)
+            if not text:
+                continue
+            parts.append(text)
+            await bash_msg.append_output(text)
+        final_text = decoder.decode(b"", final=True)
+        if not final_text:
+            return
+        parts.append(final_text)
+        await bash_msg.append_output(final_text)
+
+    @staticmethod
+    async def _kill_running_process(proc: asyncio.subprocess.Process | None) -> None:
+        if proc is None or proc.returncode is not None:
+            return
+        try:
+            proc.kill()
+        except ProcessLookupError:
+            pass
+        await proc.wait()
+
     async def _handle_bash_command(self, command: str) -> None:
         if not command:
             await self._mount_and_scroll(
@@ -891,21 +985,54 @@ class VibeApp(App):  # noqa: PLR0904
             )
             return
 
+        bash_msg = BashOutputMessage(command, str(Path.cwd()), pending=True)
+        await self._mount_and_scroll(bash_msg)
+        await self._ensure_loading_widget("Running command")
+        bash_loading_widget = self._loading_widget
+
+        proc: asyncio.subprocess.Process | None = None
+        stdout_parts: list[str] = []
+        stderr_parts: list[str] = []
         try:
-            result = subprocess.run(
-                command, shell=True, capture_output=True, text=False, timeout=30
+            proc = await asyncio.create_subprocess_shell(
+                command, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
             )
-            stdout = (
-                result.stdout.decode("utf-8", errors="replace") if result.stdout else ""
-            )
-            stderr = (
-                result.stderr.decode("utf-8", errors="replace") if result.stderr else ""
-            )
-            output = stdout or stderr or "(no output)"
-            exit_code = result.returncode
-            await self._mount_and_scroll(
-                BashOutputMessage(command, str(Path.cwd()), output, exit_code)
-            )
+
+            try:
+                await asyncio.wait_for(
+                    asyncio.gather(
+                        self._bash_read_stream(proc.stdout, stdout_parts, bash_msg),
+                        self._bash_read_stream(proc.stderr, stderr_parts, bash_msg),
+                        proc.wait(),
+                    ),
+                    timeout=30,
+                )
+            except TimeoutError:
+                await self._kill_running_process(proc)
+                stdout = "".join(stdout_parts)
+                stderr = "".join(stderr_parts)
+                await bash_msg.finish(1)
+                await self._mount_and_scroll(
+                    ErrorMessage(
+                        "Command timed out after 30 seconds",
+                        collapsed=self._tools_collapsed,
+                    )
+                )
+                await self.agent_loop.inject_user_context(
+                    self._format_manual_command_context(
+                        command=command,
+                        cwd=str(Path.cwd()),
+                        stdout=stdout,
+                        stderr=stderr,
+                        status="timed out after 30 seconds",
+                    )
+                )
+                return
+
+            stdout = "".join(stdout_parts)
+            stderr = "".join(stderr_parts)
+            exit_code = proc.returncode or 0
+            await bash_msg.finish(exit_code)
             await self.agent_loop.inject_user_context(
                 self._format_manual_command_context(
                     command=command,
@@ -915,33 +1042,25 @@ class VibeApp(App):  # noqa: PLR0904
                     stderr=stderr,
                 )
             )
-        except subprocess.TimeoutExpired as error:
-            stdout = (
-                error.stdout.decode("utf-8", errors="replace")
-                if isinstance(error.stdout, bytes)
-                else (error.stdout or "")
-            )
-            stderr = (
-                error.stderr.decode("utf-8", errors="replace")
-                if isinstance(error.stderr, bytes)
-                else (error.stderr or "")
-            )
-            await self._mount_and_scroll(
-                ErrorMessage(
-                    "Command timed out after 30 seconds",
-                    collapsed=self._tools_collapsed,
-                )
-            )
+        except asyncio.CancelledError:
+            await self._kill_running_process(proc)
+            await bash_msg.finish(1, interrupted=True)
+            stdout = "".join(stdout_parts)
+            stderr = "".join(stderr_parts)
             await self.agent_loop.inject_user_context(
                 self._format_manual_command_context(
                     command=command,
                     cwd=str(Path.cwd()),
                     stdout=stdout,
                     stderr=stderr,
-                    status="timed out after 30 seconds",
+                    status="interrupted by user",
                 )
             )
         except Exception as e:
+            await self._kill_running_process(proc)
+            await bash_msg.finish(1)
+            stdout = "".join(stdout_parts)
+            stderr = "".join(stderr_parts)
             await self._mount_and_scroll(
                 ErrorMessage(f"Command failed: {e}", collapsed=self._tools_collapsed)
             )
@@ -949,9 +1068,14 @@ class VibeApp(App):  # noqa: PLR0904
                 self._format_manual_command_context(
                     command=command,
                     cwd=str(Path.cwd()),
+                    stdout=stdout,
+                    stderr=stderr,
                     status=f"failed before completion: {e}",
                 )
             )
+        finally:
+            if self._loading_widget is bash_loading_widget:
+                await self._remove_loading_widget()
 
     def _get_bash_max_output_bytes(self) -> int:
         from vibe.core.tools.builtins.bash import BashToolConfig
@@ -1207,10 +1331,30 @@ class VibeApp(App):  # noqa: PLR0904
         try:
             await self._handle_agent_loop_init()
             await self._ensure_loading_widget()
+            message_id = str(uuid4())
+            prompt_payload = build_path_prompt_payload(prompt, base_dir=Path.cwd())
+            if prompt_payload.all_resources:
+                context_types: dict[str, int] = {}
+                for r in prompt_payload.all_resources:
+                    context_types[r.kind] = context_types.get(r.kind, 0) + 1
+                file_ext_counts: dict[str, int] = {}
+                for r in prompt_payload.all_resources:
+                    if r.kind == "file" and r.path.suffix:
+                        file_ext_counts[r.path.suffix] = (
+                            file_ext_counts.get(r.path.suffix, 0) + 1
+                        )
+                self.agent_loop.telemetry_client.send_at_mention_inserted(
+                    nb_mentions=len(prompt_payload.all_resources),
+                    context_types=context_types,
+                    file_extensions=file_ext_counts or None,
+                    message_id=message_id,
+                )
             rendered_prompt = render_path_prompt(prompt, base_dir=Path.cwd())
             self._narrator_manager.cancel()
             self._narrator_manager.on_turn_start(rendered_prompt)
-            async with aclosing(self.agent_loop.act(rendered_prompt)) as events:
+            async with aclosing(
+                self.agent_loop.act(rendered_prompt, client_message_id=message_id)
+            ) as events:
                 await self._handle_agent_loop_events(events)
         except asyncio.CancelledError:
             await self._handle_turn_error()
@@ -1281,6 +1425,12 @@ class VibeApp(App):  # noqa: PLR0904
             if show_message:
                 await self._mount_and_scroll(UserMessage("/teleport"))
             if not has_history:
+                send_teleport_early_failure_telemetry(
+                    self.agent_loop.telemetry_client,
+                    stage="no_history",
+                    error_class="TeleportNoHistoryError",
+                    nb_session_messages=len(self.agent_loop.messages[1:]),
+                )
                 await self._mount_and_scroll(
                     ErrorMessage(
                         "No conversation history to teleport.",
@@ -1303,6 +1453,12 @@ class VibeApp(App):  # noqa: PLR0904
         await self._mount_and_scroll(teleport_msg)
 
         if self._remote_manager.is_active:
+            send_teleport_early_failure_telemetry(
+                self.agent_loop.telemetry_client,
+                stage="remote_session",
+                error_class="TeleportRemoteSessionError",
+                nb_session_messages=len(self.agent_loop.messages[1:]),
+            )
             await loading.remove()
             await self._mount_and_scroll(
                 ErrorMessage(
@@ -1334,11 +1490,11 @@ class VibeApp(App):  # noqa: PLR0904
                         teleport_msg.set_status("Syncing with remote...")
                     case TeleportStartingWorkflowEvent():
                         teleport_msg.set_status("Teleporting...")
-                    case TeleportWaitingForGitHubEvent():
-                        teleport_msg.set_status("Connecting to GitHub...")
-                    case TeleportAuthRequiredEvent(oauth_url=url):
+                    case TeleportWaitingForGitHubEvent(message=msg):
+                        teleport_msg.set_status(msg or "Connecting to GitHub...")
+                    case TeleportAuthRequiredEvent(oauth_url=url, message=msg):
                         webbrowser.open(url)
-                        teleport_msg.set_status("Authorizing GitHub...")
+                        teleport_msg.set_status(msg or "Authorizing GitHub...")
                     case TeleportAuthCompleteEvent():
                         teleport_msg.set_status("GitHub authorized")
                     case TeleportFetchingUrlEvent():
@@ -1543,6 +1699,53 @@ class VibeApp(App):  # noqa: PLR0904
     async def _show_data_retention(self, **kwargs: Any) -> None:
         await self._mount_and_scroll(UserCommandMessage(DATA_RETENTION_MESSAGE))
 
+    async def _rename_local_session(self, title: str) -> str:
+        session_logger = self.agent_loop.session_logger
+        if not session_logger.enabled or session_logger.session_metadata is None:
+            raise ValueError("Session logging is disabled in configuration.")
+
+        if (
+            session_logger.session_dir is not None
+            and session_logger.metadata_filepath.exists()
+        ):
+            await update_saved_session_title_at_path(session_logger.session_dir, title)
+
+        session_logger.set_title(title)
+        renamed_title = session_logger.session_metadata.title
+        assert renamed_title is not None
+        return renamed_title
+
+    async def _rename_session(self, cmd_args: str = "", **kwargs: Any) -> None:
+        if self._remote_manager.is_active:
+            await self._mount_and_scroll(
+                ErrorMessage(
+                    "Renaming is only supported for local sessions.",
+                    collapsed=self._tools_collapsed,
+                )
+            )
+            return
+
+        title = cmd_args.strip()
+        if not title:
+            await self._mount_and_scroll(
+                ErrorMessage("Usage: /rename <title>", collapsed=self._tools_collapsed)
+            )
+            return
+
+        try:
+            renamed_title = await self._rename_local_session(title)
+        except Exception as e:
+            await self._mount_and_scroll(
+                ErrorMessage(
+                    f"Failed to rename session: {e}", collapsed=self._tools_collapsed
+                )
+            )
+            return
+
+        await self._mount_and_scroll(
+            UserCommandMessage(f'Session renamed to "{renamed_title}".')
+        )
+
     async def _show_session_picker(self, **kwargs: Any) -> None:
         cwd = str(Path.cwd())
         local_sessions = (
@@ -1585,7 +1788,8 @@ class VibeApp(App):  # noqa: PLR0904
         sessions = sorted(raw_sessions, key=lambda s: s.end_time or "", reverse=True)
 
         latest_messages = {
-            s.option_id: SessionLoader.get_first_user_message(
+            s.option_id: s.title
+            or SessionLoader.get_first_user_message(
                 s.session_id, self.config.session_logging
             )
             for s in sessions
@@ -1644,6 +1848,8 @@ class VibeApp(App):  # noqa: PLR0904
                 f"Session `{short_session_id(session.session_id)}` not found."
             )
 
+        self._emit_session_closed_for_active_session()
+
         loaded_messages, metadata = SessionLoader.load_session(session_path)
         if self._chat_input_container:
             self._chat_input_container.set_custom_border(None)
@@ -1672,6 +1878,7 @@ class VibeApp(App):  # noqa: PLR0904
         if self.event_handler:
             self.event_handler.is_remote = False
         await self._resume_history_from_messages()
+        self._loop_runner.restore_from_session()
         await self._mount_and_scroll(
             UserCommandMessage(
                 f"Resumed session `{short_session_id(session.session_id)}`"
@@ -1682,6 +1889,8 @@ class VibeApp(App):  # noqa: PLR0904
         await self._remote_manager.attach(
             session_id=session.session_id, config=self.config
         )
+        self._emit_session_closed_for_active_session()
+        self.agent_loop.session_id = session.session_id
         self._refresh_profile_widgets()
         if self._chat_input_container:
             self._chat_input_container.set_custom_border(None)
@@ -1844,6 +2053,10 @@ class VibeApp(App):  # noqa: PLR0904
                 )
             )
 
+    async def _loop_command(self, cmd_args: str = "", **kwargs: Any) -> None:
+        widget = await self._loop_runner.handle_command(cmd_args)
+        await self._mount_and_scroll(widget)
+
     async def _compact_history(self, cmd_args: str = "", **kwargs: Any) -> None:
         if self._agent_running:
             await self._mount_and_scroll(
@@ -1867,22 +2080,32 @@ class VibeApp(App):  # noqa: PLR0904
             return
 
         old_tokens = self.agent_loop.stats.context_tokens
+        old_session_id = self.agent_loop.session_id
         compact_msg = CompactMessage()
         self.event_handler.current_compact = compact_msg
         await self._mount_and_scroll(compact_msg)
 
         self._agent_task = asyncio.create_task(
-            self._run_compact(compact_msg, old_tokens, cmd_args.strip())
+            self._run_compact(compact_msg, old_tokens, old_session_id, cmd_args.strip())
         )
 
     async def _run_compact(
-        self, compact_msg: CompactMessage, old_tokens: int, extra_instructions: str = ""
+        self,
+        compact_msg: CompactMessage,
+        old_tokens: int,
+        old_session_id: str,
+        extra_instructions: str = "",
     ) -> None:
         self._agent_running = True
         try:
             await self.agent_loop.compact(extra_instructions=extra_instructions)
             new_tokens = self.agent_loop.stats.context_tokens
-            compact_msg.set_complete(old_tokens=old_tokens, new_tokens=new_tokens)
+            compact_msg.set_complete(
+                old_tokens=old_tokens,
+                new_tokens=new_tokens,
+                old_session_id=old_session_id,
+                new_session_id=self.agent_loop.session_id,
+            )
 
         except asyncio.CancelledError:
             compact_msg.set_error("Compaction interrupted")
@@ -1911,9 +2134,18 @@ class VibeApp(App):  # noqa: PLR0904
         return short_session_id(self.agent_loop.session_logger.session_id)
 
     async def _exit_app(self, **kwargs: Any) -> None:
+        self._emit_session_closed_for_active_session()
+        await self._loop_runner.stop()
         self._log_reader.shutdown()
+        await self._voice_manager.close()
         await self._narrator_manager.close()
-        self.exit(result=self._get_session_resume_info())
+        await self.agent_loop.aclose()
+        try:
+            await self.agent_loop.telemetry_client.aclose()
+        except Exception as exc:
+            logger.error("Failed to close telemetry client during exit", exc_info=exc)
+        finally:
+            self.exit(result=self._get_session_resume_info())
 
     def _make_default_voice_manager(self) -> VoiceManager:
         try:
@@ -2059,6 +2291,8 @@ class VibeApp(App):  # noqa: PLR0904
                     self.query_one(SessionPickerApp).focus()
                 case BottomApp.MCP:
                     self.query_one(MCPApp).focus()
+                case BottomApp.ConnectorAuth:
+                    self.query_one(ConnectorAuthApp).focus()
                 case BottomApp.Rewind:
                     self.query_one(RewindApp).focus()
                 case BottomApp.Voice:
@@ -2335,7 +2569,7 @@ class VibeApp(App):  # noqa: PLR0904
         self.run_worker(self._interrupt_agent_loop(), exclusive=False)
 
     def _handle_bottom_app_close_escape(
-        self, widget_type: type[MCPApp] | type[ProxySetupApp]
+        self, widget_type: type[MCPApp] | type[ProxySetupApp] | type[ConnectorAuthApp]
     ) -> None:
         try:
             self.query_one(widget_type).action_close()
@@ -2350,6 +2584,8 @@ class VibeApp(App):  # noqa: PLR0904
             self._handle_voice_app_escape()
         elif self._current_bottom_app == BottomApp.MCP:
             self._handle_bottom_app_close_escape(MCPApp)
+        elif self._current_bottom_app == BottomApp.ConnectorAuth:
+            self._handle_bottom_app_close_escape(ConnectorAuthApp)
         elif self._current_bottom_app == BottomApp.ProxySetup:
             self._handle_bottom_app_close_escape(ProxySetupApp)
         elif self._current_bottom_app == BottomApp.Approval:
@@ -2400,6 +2636,9 @@ class VibeApp(App):  # noqa: PLR0904
             return True
 
         interrupted = False
+        if self._bash_task and not self._bash_task.done():
+            self._bash_task.cancel()
+            interrupted = True
         if self._agent_running:
             self._handle_agent_running_escape()
             interrupted = True
@@ -2568,14 +2807,33 @@ class VibeApp(App):  # noqa: PLR0904
             return
         self._quit_manager.request_confirmation("Ctrl+D")
 
+    def _emit_session_closed_for_active_session(self) -> None:
+        self.agent_loop.emit_session_closed_telemetry()
+
     def _force_quit(self) -> None:
+        if self._force_quit_task is not None and not self._force_quit_task.done():
+            return
+        self._force_quit_task = asyncio.create_task(self._force_quit_async())
+
+    async def _force_quit_async(self) -> None:
+        self._emit_session_closed_for_active_session()
         if self._agent_task and not self._agent_task.done():
             self._agent_task.cancel()
+        if self._bash_task and not self._bash_task.done():
+            self._bash_task.cancel()
         self._remote_manager.cancel_stream_task()
 
         self._log_reader.shutdown()
         self._narrator_manager.cancel()
-        self.exit(result=self._get_session_resume_info())
+        await self.agent_loop.aclose()
+        try:
+            await self.agent_loop.telemetry_client.aclose()
+        except Exception as exc:
+            logger.error(
+                "Failed to close telemetry client during force quit", exc_info=exc
+            )
+        finally:
+            self.exit(result=self._get_session_resume_info())
 
     def action_scroll_chat_up(self) -> None:
         try:

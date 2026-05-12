@@ -38,6 +38,7 @@ from vibe.core.teleport.types import (
     TeleportWaitingForGitHubEvent,
     TeleportYieldEvent,
 )
+from vibe.core.utils.http import build_ssl_context
 
 _DEFAULT_TELEPORT_PROMPT = "Your session has been teleported on a remote workspace. Changes of workspace has been automatically teleported. External workspace changes has NOT been teleported. Environment variables has NOT been teleported. Please continue where you left off."
 
@@ -73,7 +74,9 @@ class TeleportService:
 
     async def __aenter__(self) -> TeleportService:
         if self._client is None:
-            self._client = httpx.AsyncClient(timeout=httpx.Timeout(self._timeout))
+            self._client = httpx.AsyncClient(
+                timeout=httpx.Timeout(self._timeout), verify=build_ssl_context()
+            )
         self._nuage_client_instance = NuageClient(
             self._vibe_code_base_url,
             self._vibe_code_api_key,
@@ -98,7 +101,9 @@ class TeleportService:
     @property
     def _http_client(self) -> httpx.AsyncClient:
         if self._client is None:
-            self._client = httpx.AsyncClient(timeout=httpx.Timeout(self._timeout))
+            self._client = httpx.AsyncClient(
+                timeout=httpx.Timeout(self._timeout), verify=build_ssl_context()
+            )
             self._owns_client = True
         return self._client
 
@@ -184,13 +189,22 @@ class TeleportService:
         )
 
         yield TeleportWaitingForGitHubEvent()
-        github_data = await self._nuage_client.get_github_integration(execution_id)
 
-        if not github_data.connected:
-            if github_data.oauth_url:
-                yield TeleportAuthRequiredEvent(oauth_url=github_data.oauth_url)
-            await self._nuage_client.wait_for_github_connection(execution_id)
-            yield TeleportAuthCompleteEvent()
+        auth_event_sent = False
+        async for github_data in self._nuage_client.wait_for_github_connection(
+            execution_id
+        ):
+            if github_data.connected:
+                break
+            if not auth_event_sent and github_data.oauth_url:
+                yield TeleportAuthRequiredEvent(
+                    oauth_url=github_data.oauth_url, message=github_data.error
+                )
+                auth_event_sent = True
+            if github_data.error:
+                yield TeleportWaitingForGitHubEvent(message=github_data.error)
+
+        yield TeleportAuthCompleteEvent()
 
         yield TeleportFetchingUrlEvent()
         chat_url = await self._nuage_client.get_chat_assistant_url(execution_id)
