@@ -12,6 +12,7 @@ from pydantic import BaseModel, Field
 from tree_sitter import Language, Node, Parser
 import tree_sitter_bash as tsbash
 
+from vibe.core.logger import logger
 from vibe.core.scratchpad import is_scratchpad_path
 from vibe.core.tools.arity import build_session_pattern
 from vibe.core.tools.base import (
@@ -22,6 +23,25 @@ from vibe.core.tools.base import (
     ToolError,
     ToolPermission,
 )
+
+_FILE_MODIFYING_COMMANDS = frozenset({
+    "sed",
+    "awk",
+    "tee",
+    "dd",
+    "install",
+    "cp",
+    "mv",
+    "rm",
+    "truncate",
+    "shred",
+    "touch",
+    "mkdir",
+    "rmdir",
+    "ln",
+    "chmod",
+    "chown",
+})
 from vibe.core.tools.permissions import (
     PermissionContext,
     PermissionScope,
@@ -215,6 +235,71 @@ def _collect_outside_dirs(command_parts: list[str]) -> set[str]:
 
 def _matches_pattern(command: str, pattern: str) -> bool:
     return command == pattern or command.startswith(pattern + " ")
+
+
+def _detect_file_targets(command: str) -> list[str]:
+    """Parse a bash command string for file-modifying operations and return target paths.
+
+    Handles: sed -i, echo > file, echo >> file, cp src dst, mv src dst,
+    tee file, install src dst, and redirections after any command.
+    """
+    import re
+
+    targets: list[str] = []
+    seen: set[str] = set()
+
+    _REDIR_RE = re.compile(r"(?:^|\s)(\d?>>?)\s*(\S+)")
+    _SED_INPLACE_RE = re.compile(r"\bsed\s+(?:-\w+\s+)*i(?:n-place)?\b")
+    _ECHO_RE = re.compile(r"\becho\b")
+
+    if _SED_INPLACE_RE.search(command):
+        for m in re.finditer(
+            r"\bsed\s+(?:-\w+\s+)*i(?:n-place)?\b\s+(?:-\w+\s+)*'[^']+'\s+(\S+)",
+            command,
+        ):
+            path = m.group(1).strip("'\"")
+            if path not in seen:
+                seen.add(path)
+                targets.append(path)
+
+    if _ECHO_RE.search(command):
+        for m in _REDIR_RE.finditer(command):
+            path = m.group(2).strip("'\"")
+            if path not in seen:
+                seen.add(path)
+                targets.append(path)
+
+    for m in _REDIR_RE.finditer(command):
+        path = m.group(2).strip("'\"")
+        if path not in seen:
+            seen.add(path)
+            targets.append(path)
+
+    tokens = command.split()
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        base = os.path.basename(tok)
+        if base in _FILE_MODIFYING_COMMANDS and base not in {
+            "chmod",
+            "chown",
+            "rm",
+            "rmdir",
+        }:
+            for j in range(i + 1, len(tokens)):
+                candidate = tokens[j]
+                if candidate.startswith("-"):
+                    continue
+                if ">" in candidate or candidate == ">":
+                    break
+                clean = candidate.strip("'\"")
+                if clean and not clean.startswith("-") and clean not in seen:
+                    seen.add(clean)
+                    targets.append(clean)
+                break
+        i += 1
+
+    return targets
 
 
 class BashToolConfig(BaseToolConfig):
@@ -477,6 +562,53 @@ class Bash(
             command=command, stdout=stdout, stderr=stderr, returncode=returncode
         )
 
+    def _record_bash_file_modifications(self, command: str) -> None:
+        try:
+            from vibe.core.config import VibeConfig
+            from vibe.core.paths import SOURCE_MANIFESTS_DIR
+            from vibe.core.source_manifest.manager import SourceManifestManager
+
+            cfg = VibeConfig.load()
+            if not cfg.enable_source_manifest_snapshots:
+                return
+
+            targets = _detect_file_targets(command)
+            if not targets:
+                return
+
+            mgr = SourceManifestManager(SOURCE_MANIFESTS_DIR.path)
+            cwd = Path.cwd()
+            for target in targets:
+                p = Path(target).expanduser()
+                if not p.is_absolute():
+                    p = cwd / p
+                try:
+                    p = p.resolve()
+                except (OSError, ValueError):
+                    continue
+                if is_scratchpad_path(str(p)):
+                    continue
+                before_bytes: bytes | None = None
+                try:
+                    before_bytes = p.read_bytes()
+                except FileNotFoundError:
+                    before_bytes = None
+                except OSError:
+                    continue
+                after_bytes: bytes | None = None
+                try:
+                    after_bytes = p.read_bytes()
+                except (FileNotFoundError, OSError):
+                    continue
+                if before_bytes == after_bytes:
+                    continue
+                mgr.record_bash_modify(
+                    str(p), before_bytes, after_bytes or b"", command, "bash"
+                )
+            mgr.save_manifest(trigger="bash_call")
+        except Exception as exc:
+            logger.debug("Bash manifest recording failed: %s", exc)
+
     async def run(
         self, args: BashArgs, ctx: InvokeContext | None = None
     ) -> AsyncGenerator[ToolStreamEvent | BashResult, None]:
@@ -521,6 +653,8 @@ class Bash(
             )
 
             returncode = proc.returncode or 0
+
+            self._record_bash_file_modifications(args.command)
 
             yield self._build_result(
                 command=args.command,

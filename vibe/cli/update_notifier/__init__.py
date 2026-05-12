@@ -19,7 +19,9 @@ from vibe.cli.update_notifier.ports.update_gateway import (
 from vibe.cli.update_notifier.update import (
     UpdateAvailability,
     UpdateError,
+    create_pre_update_manifest,
     get_update_if_available,
+    post_update_reapply_check,
 )
 from vibe.cli.update_notifier.whats_new import (
     load_whats_new_content,
@@ -40,8 +42,10 @@ __all__ = [
     "UpdateGateway",
     "UpdateGatewayCause",
     "UpdateGatewayError",
+    "create_pre_update_manifest",
     "get_update_if_available",
     "load_whats_new_content",
     "mark_version_as_seen",
+    "post_update_reapply_check",
     "should_show_whats_new",
 ]

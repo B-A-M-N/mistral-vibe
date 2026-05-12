@@ -15,6 +15,7 @@ from vibe.cli.update_notifier import (
     UpdateGatewayCause,
     UpdateGatewayError,
 )
+from vibe.core.logger import logger
 
 UPDATE_CACHE_TTL_SECONDS = 24 * 60 * 60
 
@@ -125,7 +126,41 @@ async def get_update_if_available(
 UPDATE_COMMANDS = ["uv tool upgrade mistral-vibe", "brew upgrade mistral-vibe"]
 
 
+async def create_pre_update_manifest() -> None:
+    try:
+        from vibe.core.paths import SOURCE_MANIFESTS_DIR
+        from vibe.core.source_manifest.manager import SourceManifestManager
+
+        mgr = SourceManifestManager(SOURCE_MANIFESTS_DIR.path)
+        manifest = mgr.load_latest_manifest()
+        if manifest is not None:
+            mgr.save_manifest(trigger="pre_update")
+    except Exception as exc:
+        logger.debug("Pre-update manifest creation failed: %s", exc)
+
+
+async def post_update_reapply_check() -> None:
+    try:
+        from vibe.core.paths import SOURCE_MANIFESTS_DIR
+        from vibe.core.source_manifest.manager import SourceManifestManager
+        from vibe.core.source_manifest.reapply import ManifestReapplier
+
+        mgr = SourceManifestManager(SOURCE_MANIFESTS_DIR.path)
+        manifest = mgr.load_latest_manifest()
+        if manifest is None:
+            return
+        if manifest.trigger != "pre_update":
+            return
+        reapplier = ManifestReapplier(manifest)
+        results = reapplier.verify()
+        for entry, status in results:
+            logger.info("Post-update manifest check: %s %s", entry.path, status)
+    except Exception as exc:
+        logger.debug("Post-update reapply check failed: %s", exc)
+
+
 async def do_update() -> bool:
+    await create_pre_update_manifest()
     for command in UPDATE_COMMANDS:
         process = await asyncio.create_subprocess_shell(
             command,
@@ -135,5 +170,6 @@ async def do_update() -> bool:
         )
         await process.wait()
         if process.returncode == 0:
+            await post_update_reapply_check()
             return True
     return False

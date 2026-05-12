@@ -34,6 +34,7 @@ from vibe.core.llm.format import (
     ResolvedToolCall,
 )
 from vibe.core.llm.types import BackendLike
+from vibe.core.logger import logger
 from vibe.core.middleware import (
     CHAT_AGENT_EXIT,
     CHAT_AGENT_REMINDER,
@@ -1040,6 +1041,8 @@ class AgentLoop:
             if result_model is None:
                 raise ToolError("Tool did not yield a result")
 
+            self._record_tool_manifest(tool_instance, tool_call, result_model)
+
             result_dict = result_model.model_dump()
             text = "\n".join(f"{k}: {v}" for k, v in result_dict.items())
             extra = tool_instance.get_result_extra(result_model)
@@ -1076,6 +1079,44 @@ class AgentLoop:
             else:
                 self.stats.tool_calls_failed += 1
             yield self._tool_failure_event(tool_call, error_msg, decision, span=span)
+
+    def _record_tool_manifest(
+        self,
+        tool_instance: BaseTool,
+        tool_call: ResolvedToolCall,
+        result_model: BaseModel,
+    ) -> None:
+        try:
+            from vibe.core.paths import SOURCE_MANIFESTS_DIR
+            from vibe.core.source_manifest.manager import SourceManifestManager
+
+            cfg = self.config
+            if not cfg.enable_source_manifest_snapshots:
+                return
+
+            mgr = SourceManifestManager(SOURCE_MANIFESTS_DIR.path)
+            tool_name = tool_instance.get_name()
+
+            if tool_name == "write_file":
+                content = getattr(result_model, "content", None)
+                path = getattr(result_model, "path", None)
+                if content is not None and path is not None:
+                    mgr.record_write(path, content.encode("utf-8"), tool_name)
+                    mgr.save_manifest(trigger="tool_call")
+
+            elif tool_name == "search_replace":
+                file_path = getattr(result_model, "file", None)
+                content_str = getattr(result_model, "content", None)
+                if file_path is not None and content_str is not None:
+                    from vibe.core.tools.builtins.search_replace import SearchReplace
+
+                    blocks = SearchReplace._parse_search_replace_blocks(content_str)
+                    pairs = [{"search": s, "replace": r} for s, r in blocks]
+                    post_content = Path(file_path).read_bytes()
+                    mgr.record_patch(file_path, pairs, post_content, tool_name)
+                    mgr.save_manifest(trigger="tool_call")
+        except Exception as exc:
+            logger.debug("Source manifest recording failed: %s", exc)
 
     async def _handle_tool_calls(
         self, resolved: ResolvedMessage

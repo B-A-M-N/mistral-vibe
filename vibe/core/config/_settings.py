@@ -516,6 +516,7 @@ class VibeConfig(BaseSettings):
     include_prompt_detail: bool = True
     enable_update_checks: bool = True
     enable_auto_update: bool = True
+    enable_source_manifest_snapshots: bool = True
     enable_notifications: bool = True
     api_timeout: float = 720.0
     auto_compact_threshold: int = 200_000
@@ -975,8 +976,24 @@ class VibeConfig(BaseSettings):
         if not get_harness_files_manager().persist_allowed:
             return
         current_config = TomlFileSettingsSource(cls).toml_data
+        before_toml = (
+            tomli_w.dumps(_to_toml_document(current_config)) if current_config else ""
+        )
         merged_config = deep_update(current_config, updates)
         cls.dump_config(merged_config)
+        if not cls.model_validate(merged_config).enable_source_manifest_snapshots:
+            return
+        try:
+            from vibe.core.paths import SOURCE_MANIFESTS_DIR
+            from vibe.core.source_manifest.manager import SourceManifestManager
+
+            after_toml = tomli_w.dumps(_to_toml_document(merged_config))
+            mgr = SourceManifestManager(SOURCE_MANIFESTS_DIR.path)
+            config_path = str(mgr._manifests_dir / "config-hook")
+            mgr.record_config_change(config_path, before_toml, after_toml)
+            mgr.save_manifest(trigger="config_change")
+        except Exception as exc:
+            logger.debug("Source manifest config recording failed: %s", exc)
 
     @classmethod
     def dump_config(cls, config: dict[str, Any]) -> None:
